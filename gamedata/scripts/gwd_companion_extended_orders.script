@@ -1,0 +1,534 @@
+-- gwd_companion_extended_orders - приказ «Атаковать «<база>»» в меню команд напарникам (средняя кнопка мыши).
+--
+-- Столбик меню (API базы addons.register_companion_menu_column, gw_companion_menu.script; вики - lua_api.md, «Меню
+-- команд напарникам») строится при каждом открытии меню: по кнопке на вражескую базу ТЕКУЩЕЙ локации, ближние сверху,
+-- не больше capture_max_buttons (settings.ltx).
+--   Какие базы: utils.level_bases(уровень игрока); владелец известен (common.base_owner), это человеческая
+--   группировка (логова мутантов не берутся - вопрос разработчику, plan.md §12) и враг группировки игрока
+--   (game_relations.is_factions_enemies, как route.hostile).
+--
+-- Кто идёт (решение разработчика 2026-11-15): только отряды-напарники группировки игрока. Отряд другой группировки
+-- (в том числе союзной) захватил бы базу для своей группировки - он приказ не получает (одно сообщение на клик:
+-- st_gwd_ce_orders_news_foreign). Нет ни одного своего отряда - столбика нет.
+--
+-- Как идёт штурм (механика захвата - check_owner плагина gw_eoc; plan.md §12):
+--   1. Отряды остаются напарниками и идут к базе так же, как по команде базы «иди в точку»
+--      (axr_companions.move_to_point): бойцам - «за мной» и точка боя axr_fight_from_cover.set_fight_from_point на
+--      вершину смарта, командиру - st.beh.rally_lvid (axr_beh ведёт его туда level_path, бойцы идут за ним). Режим боя
+--      на время штурма - «огонь по готовности» (axr_companions.set_companion_to_attack_state), прежний
+--      возвращается в конце, если игрок не переключил его сам. Раз в poll_ms точка ставится снова (axr_beh сбрасывает
+--      rally_lvid при смене поведения), новым онлайн-бойцам - тоже.
+--   2. Захват засчитывает только check_owner плагина: пока на смарте стоит хоть один засчитанный отряд владельца,
+--      владелец не меняется; когда их нет - смарт берёт группировка с большим числом засчитанных отрядов (служебный -
+--      +1), нет никого - владелец "none". Напарники в борде смарта не стоят (utils.make_companion_squad снимает их),
+--      поэтому сами владельцем не становятся: их дело - перебить гарнизон.
+--   3. Как только владелец базы перестал быть врагом, штурм кончается (capture_done): все отряды - «за мной», к игроку
+--      (напарником на базе никто не остаётся). Если база ничья или уже наша - на ней появляется ПРОВОДНИК группировки
+--      игрока (addons.squads.spawn_service(смарт, "explorer", группировка) = utils.spawn_smart_service_squad базы:
+--      секция <группировка>_sim_squad_explorer, sim_squad.create_squad - как служебные отряды игры, событие
+--      smart_terrain_on_service_squad). Служебный отряд стоит в борде смарта, check_owner засчитывает его - база
+--      переходит группировке игрока; симуляция его не уводит, упаковка гарнизона при уходе игрока с локации и сейв
+--      держат его, как служебные отряды базы. Проводник этой группировки уже есть (живой или упакованный) - второго
+--      нет. Секции проводника у группировки нет (у людей есть у всех) - никого не создаём, база остаётся ничьей
+--      (st_gwd_ce_orders_news_no_hold, строка в логе). База союзная или нейтральная - отряды просто возвращаются.
+--   Почему не sim_squad.set_target на сам отряд-напарник: get_script_target ведёт напарника к актору, а
+--   specific_update снимает его с борда, как только тик плагина отметит прибытие, - захват мигал бы. Почему не
+--   отпускать отряд в симуляцию: тогда он перестаёт слушать игрока («за мной» / «жди») и пропадает из меню.
+--
+-- Конец штурма без захвата: приказ игрока «жди» / «за мной» / «иди в точку» (хуки на axr_companions.
+-- set_companion_to_wait_state / set_companion_to_follow_state и axr_fight_from_cover.set_fight_from_point - те же
+-- функции, что ловит поручение продажи) - штурм этого отряда снят, приказ выполняется как обычно; отряд погиб
+-- или пропал; отряд ушёл в офлайн дольше offline_grace_sec (игрок ушёл далеко - напарник офлайн идёт к нему);
+-- смена уровня игроком (отряд переносит за игроком база).
+-- Отряд в поручении продажи (gwd_companion_extended_errand) приказ не получает: сообщение «заняты продажей»
+-- (errand.order_blocked). Отряды заданий (не non_task_companions) тоже не идут.
+-- Сейв: записи штурма (отряд, смарт, прежний режим боя бойцов) - m_data.gwd_companion_extended_orders; точку боя и
+-- rally_lvid после загрузки ставит заново update.
+
+local common = gwd_companion_extended_common
+local log = common.log
+local setting = common.setting
+
+-- id столбика в меню; id кнопки - COLUMN_ID .. "_" .. id смарта
+COLUMN_ID = "gwd_companion_extended_capture"
+-- Порядок столбика среди столбиков аддонов (первый - справа от кнопок базы)
+COLUMN_ORDER = 100
+
+-- Функции базы, через которые проходят приказы «жди» / «за мной» / «иди в точку» (первый аргумент - боец)
+ORDER_HOOKS = {
+  "axr_companions.set_companion_to_wait_state",
+  "axr_companions.set_companion_to_follow_state",
+  "axr_fight_from_cover.set_fight_from_point"
+}
+
+local SAVE_KEY = "gwd_companion_extended_orders"
+local SAVE_VERSION = 1
+
+-- squad_id -> {squad_id, smart_id, caption, icon, combat = {[id бойца] = {ic, iae}}}. Поля "_" - память (не в сейве):
+-- _applied[id бойца] - точка боя поставлена; _offline_since - time_global ухода отряда в офлайн
+assaults = {}
+
+-- Свои вызовы функций приказов (apply): хук их не считает приказом игрока
+local applying = false
+local next_poll = 0
+
+----------------------------------------------------------------------------------------------------------------------
+-- Цели
+----------------------------------------------------------------------------------------------------------------------
+local function no_owner(owner)
+  return owner == nil or owner == "" or owner == "none"
+end
+
+-- Владелец - враг группировки игрока (люди; мутанты - нет)
+function enemy_owner(owner)
+  if no_owner(owner) or common.is_monster_faction(owner) then
+    return false
+  end
+  local actor_faction = utils.actor_base_faction()
+  return actor_faction ~= nil and owner ~= actor_faction and
+    game_relations.is_factions_enemies(actor_faction, owner) == true
+end
+
+-- База годится в цель: смарт, владелец известен и враг. Возвращает владельца или nil и причину (для лога)
+function base_target(base_id)
+  local se = alife_object(base_id)
+  if not (se and IsSmart(se)) then
+    return nil, "not a smart"
+  end
+  local owner, known = common.base_owner(base_id)
+  if not known then
+    return nil, "owner unknown"
+  end
+  if not enemy_owner(owner) then
+    return nil, "owner " .. tostring(owner) .. " is not an enemy"
+  end
+  return owner
+end
+
+-- Вражеские базы уровня level_id, ближние к pos сверху, не больше max: { {id, owner, dist}, ... }
+function targets(level_id, pos, max)
+  local out = {}
+  if level_id == nil then
+    return out
+  end
+  for _, id in ipairs(utils.level_bases(level_id)) do
+    local owner = base_target(id)
+    if owner then
+      local se = alife_object(id)
+      out[#out + 1] = {id = id, owner = owner, dist = pos and pos:distance_to(se.position) or 0}
+    end
+  end
+  table.sort(out, function(a, b)
+    if a.dist ~= b.dist then
+      return a.dist < b.dist
+    end
+    return a.id < b.id
+  end)
+  while #out > max do
+    out[#out] = nil
+  end
+  return out
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Отряды и бойцы
+----------------------------------------------------------------------------------------------------------------------
+local function news(rec, id, ...)
+  local msg = common.text(id, ...)
+  log("orders: news %s: %s", id, msg)
+  utils.news_params(rec.caption or "", msg, rec.icon or "ui_pda2_mtask_overlay", 0, setting("news_showtime_ms", 10000))
+end
+
+-- Отряд задания (сопровождение по квесту): ни один боец не в non_task_companions
+local function task_squad(squad)
+  for id in pairs(common.member_ids(squad)) do
+    if axr_companions.non_task_companions[id] then
+      return false
+    end
+  end
+  return true
+end
+
+-- Отряд группировки игрока (может стать гарнизоном)
+local function own_faction(squad)
+  return squad:get_squad_community() == utils.actor_base_faction()
+end
+
+-- Вершина смарта, доступная бойцу
+local function reachable_vertex(npc, vid)
+  if npc:accessible(vid) then
+    return vid
+  end
+  return npc:accessible_nearest(utils.level_vertex_position(vid), vector())
+end
+
+-- Боец в режиме «огонь по готовности» (ни одного флага игнора боя)
+local function in_attack_state(npc)
+  return not npc:has_info("npcx_beh_ignore_combat") and not npc:has_info("npcx_beh_ignore_actor_enemies")
+end
+
+-- Штурм для одного онлайн-бойца: прежний режим боя запомнить (один раз), «огонь по готовности», «за мной», точка боя
+local function apply_member(rec, npc, vid)
+  local id = npc:id()
+  if rec.combat[id] == nil then
+    rec.combat[id] = {ic = npc:has_info("npcx_beh_ignore_combat"), iae = npc:has_info("npcx_beh_ignore_actor_enemies")}
+  end
+  applying = true
+  axr_companions.set_companion_to_attack_state(npc)
+  axr_companions.set_companion_to_follow_state(npc)
+  axr_fight_from_cover.set_fight_from_point(npc, vid)
+  applying = false
+  rec._applied[id] = true
+end
+
+-- Поставить (или подтвердить) штурм отряду: новые онлайн-бойцы, точка командира
+local function apply(squad, rec)
+  local smart = alife_object(rec.smart_id)
+  if not (smart and IsSmart(smart)) then
+    return false
+  end
+  local vid = smart.m_level_vertex_id
+  local cid = squad:commander_id()
+  for _, m in ipairs(common.online_members(squad)) do
+    if not rec._applied[m.id] then
+      apply_member(rec, m.npc, vid)
+    end
+    if m.id == cid then
+      local st = db.storage[cid]
+      if st and st.beh then
+        local lvid = reachable_vertex(m.npc, vid)
+        if st.beh.rally_lvid ~= lvid then
+          st.beh.rally_lvid = lvid
+        end
+      end
+    end
+  end
+  return true
+end
+
+-- Вернуть бойцу прежний режим боя - если он всё ещё «огонь по готовности», поставленный штурмом (игрок не
+-- переключал его во время штурма)
+local function restore_combat(rec, npc)
+  local prev = rec.combat[npc:id()]
+  if not (prev and in_attack_state(npc)) then
+    return
+  end
+  if prev.ic and prev.iae then
+    axr_companions.set_companion_to_ignore_combat_state(npc)
+  elseif prev.ic then
+    axr_companions.set_companion_to_attack_only_actor_combat_enemy_state(npc)
+  end
+end
+
+-- Снять штурм отряда. opts.follow - бойцам «за мной» (снять точку боя); opts.keep_points - точку не трогать (приказ
+-- игрока ставит свою). Возвращает запись или nil
+local function release(squad_id, reason, opts)
+  local rec = assaults[squad_id]
+  if not rec then
+    return nil
+  end
+  assaults[squad_id] = nil
+  local squad = alife_object(squad_id)
+  if squad and IsSquad(squad) then
+    local cid = squad:commander_id()
+    for _, m in ipairs(common.online_members(squad)) do
+      restore_combat(rec, m.npc)
+      if opts and opts.follow then
+        applying = true
+        axr_companions.set_companion_to_follow_state(m.npc)
+        applying = false
+      end
+      local st = db.storage[m.id]
+      if m.id == cid and st and st.beh then
+        st.beh.rally_lvid = nil
+      end
+    end
+  end
+  log("orders: the assault of the squad %s on %s (%s) is over: %s", tostring(squad_id), tostring(rec.smart_id),
+    common.base_title(rec.smart_id), tostring(reason))
+  return rec
+end
+
+function cancel(squad_id, reason, opts)
+  return release(squad_id, reason, opts) ~= nil
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Старт
+----------------------------------------------------------------------------------------------------------------------
+-- Отряды squad_ids (id отрядов-напарников) идут на базу smart_id. Возвращает число отрядов, которые пошли
+function start(smart_id, squad_ids)
+  local owner, why = base_target(smart_id)
+  if not owner then
+    log("orders: the base %s is not a target any more: %s", tostring(smart_id), tostring(why))
+    return 0
+  end
+  local started = 0
+  local foreign = nil -- первый отряд чужой группировки (сообщение - одно на клик)
+  for _, squad_id in ipairs(squad_ids or {}) do
+    local squad = alife_object(squad_id)
+    local commander = squad and IsSquad(squad) and common.commander_object(squad)
+    if not (commander and axr_companions.companion_squads[squad_id]) then
+      log("orders: the squad %s is not an online companion squad - skipped", tostring(squad_id))
+    elseif xrs_kill_wounded.hostage_list[squad:commander_id()] then
+      log("orders: the squad %s is a hostage - skipped", tostring(squad_id))
+    elseif gwd_companion_extended_errand.get(squad_id) then
+      -- поручение продажи: сообщение «заняты продажей» (не чаще раза в 5 с на отряд)
+      gwd_companion_extended_errand.order_blocked(commander)
+    elseif task_squad(squad) then
+      log("orders: the squad %s is a task companion squad - skipped", tostring(squad_id))
+    elseif not own_faction(squad) then
+      log("orders: the squad %s is of %s, not of the faction of the player - skipped", tostring(squad_id),
+        tostring(squad:get_squad_community()))
+      foreign = foreign or {caption = commander:character_name(), icon = commander:character_icon()}
+    else
+      -- прежний штурм отряда (другая база) - режим боя бойцов уже запомнен: берём его
+      local old = release(squad_id, "a new target")
+      local rec = {
+        squad_id = squad_id,
+        smart_id = smart_id,
+        caption = commander:character_name(),
+        icon = commander:character_icon(),
+        combat = old and old.combat or {},
+        _applied = {}
+      }
+      assaults[squad_id] = rec
+      apply(squad, rec)
+      started = started + 1
+      news(rec, "st_gwd_ce_orders_news_start", common.base_title(smart_id))
+      log("orders: the squad %s (%s, %s) attacks %s (%s, owner %s)", tostring(squad_id), commander:name(),
+        squad:get_squad_community(), tostring(smart_id), common.base_title(smart_id), tostring(owner))
+    end
+  end
+  if foreign then
+    news(foreign, "st_gwd_ce_orders_news_foreign")
+  end
+  return started
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Конец штурма: база больше не вражеская
+----------------------------------------------------------------------------------------------------------------------
+-- Проводник группировки игрока на базе, если база ничья или уже наша. Возвращает "spawned" | "exists" | "no_hold" |
+-- "not_ours" (база союзная / нейтральная - не наше дело)
+function hold_base(smart_id, owner)
+  local faction = utils.actor_base_faction()
+  if not (no_owner(owner) or owner == faction) then
+    return "not_ours"
+  end
+  local id, why = nil, "the base has no addons.squads.spawn_service"
+  if addons.squads.spawn_service then
+    id, why = addons.squads.spawn_service(smart_id, "explorer", faction)
+  end
+  if id then
+    log("orders: the guide squad %s of %s holds %s (%s)", tostring(id), tostring(faction), tostring(smart_id),
+      common.base_title(smart_id))
+    return "spawned"
+  end
+  if why == "exists" then
+    log("orders: %s (%s) has a guide of %s already", tostring(smart_id), common.base_title(smart_id), tostring(faction))
+    return "exists"
+  end
+  common.warn("orders: no guide of %s for %s (%s): %s - the base stays ownerless", tostring(faction), tostring(smart_id),
+    common.base_title(smart_id), tostring(why))
+  return "no_hold"
+end
+
+local HOLD_NEWS = {
+  spawned = "st_gwd_ce_orders_news_captured",
+  exists = "st_gwd_ce_orders_news_captured",
+  no_hold = "st_gwd_ce_orders_news_no_hold",
+  not_ours = "st_gwd_ce_orders_news_cleared"
+}
+
+-- Все отряды штурма - к игроку; проводник держит базу. Сообщение - одно на базу, от командира первого отряда
+local function capture_done(smart_id, owner, recs)
+  for _, rec in ipairs(recs) do
+    release(rec.squad_id, "the base is no enemy's: back to the actor", {follow = true})
+  end
+  local hold = hold_base(smart_id, owner)
+  if recs[1] then
+    news(recs[1], HOLD_NEWS[hold], common.base_title(smart_id))
+  end
+  log("orders: the base %s (%s) is no enemy's now (owner %s): %d squad(s) back to the actor, hold: %s",
+    tostring(smart_id), common.base_title(smart_id), tostring(owner), #recs, hold)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Шаг (actor_on_update, раз в poll_ms)
+----------------------------------------------------------------------------------------------------------------------
+function update()
+  local tg = time_global()
+  if tg < next_poll then
+    return
+  end
+  next_poll = tg + setting("poll_ms", 1000)
+  if next(assaults) == nil then
+    return
+  end
+  local by_smart = {}
+  local grace = setting("offline_grace_sec", 10) * 1000
+  for squad_id, rec in pairs(assaults) do
+    local squad = alife_object(squad_id)
+    if not (squad and IsSquad(squad)) or squad:npc_count() <= 0 then
+      assaults[squad_id] = nil
+      log("orders: the squad %s is gone - its assault is dropped", tostring(squad_id))
+    elseif not axr_companions.companion_squads[squad_id] then
+      assaults[squad_id] = nil
+      log("orders: the squad %s is not a companion squad any more - its assault is dropped", tostring(squad_id))
+    elseif common.commander_object(squad) == nil then
+      -- офлайн: напарник идёт к игроку (get_script_target); недолго - это мог быть выход в онлайн после загрузки
+      rec._offline_since = rec._offline_since or tg
+      if tg - rec._offline_since >= grace then
+        release(squad_id, "offline")
+        news(rec, "st_gwd_ce_orders_news_lost", common.base_title(rec.smart_id))
+      end
+    else
+      rec._offline_since = nil
+      local list = by_smart[rec.smart_id]
+      if not list then
+        list = {}
+        by_smart[rec.smart_id] = list
+      end
+      list[#list + 1] = rec
+    end
+  end
+  for smart_id, recs in pairs(by_smart) do
+    local owner, known = common.base_owner(smart_id)
+    if known and not enemy_owner(owner) then
+      table.sort(recs, function(a, b)
+        return a.squad_id < b.squad_id
+      end)
+      capture_done(smart_id, owner, recs)
+    else
+      for _, rec in ipairs(recs) do
+        if not apply(alife_object(rec.squad_id), rec) then
+          release(rec.squad_id, "the smart is gone", {follow = true})
+        end
+      end
+    end
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Приказы игрока, смена уровня
+----------------------------------------------------------------------------------------------------------------------
+-- before-хук на приказы базы (ORDER_HOOKS): приказ бойцу отряда на штурме - штурм отряда снят (точку боя и движение
+-- ставит сам приказ). Свои вызовы (applying) - не приказ
+function order_hook(npc)
+  if applying or npc == nil or next(assaults) == nil then
+    return
+  end
+  local squad = get_object_squad(npc)
+  if squad and assaults[squad.id] then
+    release(squad.id, "an order of the player", {keep_points = true})
+  end
+end
+
+-- Игрок уходит с уровня: штурмы сняты (отряды переносит за игроком база)
+function on_level_changing()
+  for squad_id in pairs(assaults) do
+    release(squad_id, "the level is changing")
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Меню
+----------------------------------------------------------------------------------------------------------------------
+-- Есть ли среди отрядов меню отряд группировки игрока (иначе приказ некому дать - столбика нет)
+local function has_own_squad(squad_ids)
+  for _, id in ipairs(squad_ids or {}) do
+    local squad = alife_object(id)
+    if squad and IsSquad(squad) and own_faction(squad) then
+      return true
+    end
+  end
+  return false
+end
+
+local function menu_items(ctx)
+  if not (common.enabled() and has_own_squad(ctx.squads)) then
+    return nil
+  end
+  local list = targets(ctx.level_id, ctx.actor_pos, setting("capture_max_buttons", 6))
+  local items = {}
+  for i, t in ipairs(list) do
+    items[i] = {
+      id = COLUMN_ID .. "_" .. t.id,
+      text = common.text("st_gwd_ce_orders_attack", common.base_title(t.id)),
+      data = t.id
+    }
+  end
+  return items
+end
+
+local function menu_action(ctx, item)
+  local n = start(item.data, ctx.squads)
+  log("orders: menu - attack %s (%s): %d squad(s) of %d", tostring(item.data), common.base_title(item.data), n,
+    #ctx.squads)
+end
+
+-- Регистрация (on_load точки входа): столбик меню и хуки приказов
+function register()
+  if not addons.register_companion_menu_column then
+    log("orders: the base has no addons.register_companion_menu_column - no capture orders")
+    return
+  end
+  addons.register_companion_menu_column({
+    id = COLUMN_ID,
+    title = "st_gwd_ce_orders_column",
+    order = COLUMN_ORDER,
+    items = menu_items,
+    action = menu_action
+  })
+  for _, target in ipairs(ORDER_HOOKS) do
+    addons.hook_before(target, order_hook)
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Сейв
+----------------------------------------------------------------------------------------------------------------------
+function save(m_data)
+  local out = {}
+  for squad_id, rec in pairs(assaults) do
+    out[squad_id] = {smart_id = rec.smart_id, caption = rec.caption, icon = rec.icon, combat = rec.combat}
+  end
+  m_data[SAVE_KEY] = {v = SAVE_VERSION, assaults = out}
+end
+
+function load(m_data)
+  assaults = {}
+  local d = m_data[SAVE_KEY]
+  if type(d) ~= "table" or type(d.assaults) ~= "table" then
+    return
+  end
+  for squad_id, r in pairs(d.assaults) do
+    if type(r) == "table" and r.smart_id then
+      assaults[squad_id] = {squad_id = squad_id, smart_id = r.smart_id, caption = r.caption, icon = r.icon,
+        combat = type(r.combat) == "table" and r.combat or {}, _applied = {}}
+    end
+  end
+end
+
+function skipped(ids)
+  for id in pairs(ids) do
+    assaults[id] = nil
+  end
+end
+
+function reset()
+  assaults = {}
+  applying = false
+  next_poll = 0
+end
+
+-- Движок зовёт on_game_start каждого модуля аддона при старте партии
+function on_game_start()
+  reset()
+  RegisterScriptCallback("actor_on_update", update)
+  RegisterScriptCallback("on_level_changing", on_level_changing)
+  RegisterScriptCallback("save_state", save)
+  RegisterScriptCallback("load_state", load)
+  RegisterScriptCallback("on_save_objects_skipped", skipped)
+end

@@ -1,0 +1,261 @@
+-- gwd_companion_extended_price - цена, которую торговец платит за предмет: Lua-копия CTrade::GetItemPrice движка
+-- (xray-16\src\xrGame\trade2.cpp, GetItemPrice; покупатель - торговец, b_buying = true).
+--
+-- Экспорта цены торговца в Lua нет (у game_object из торговли только сеттеры), поэтому формула повторена здесь:
+--
+--   cost  = item:cost() онлайн (учитывает апгрейды, обвес, патроны в магазине) | средняя цена из учёта добычи
+--   cf    = (cond * 0.9 + 0.1) ^ 0.75
+--   rf    = clamp((attitude + 1000) / 2000, 0, 1)
+--   (f,e) = фактор buy-профиля торговца по секции предмета: "f, e" (одно число - оба). Нет строки в профиле - умолчание
+--           CTradeParameters: f = [trade] buy_price_factor_hostile, e = buy_price_factor_friendly (так в движке:
+--           конструктор CTradeFactors(friend, enemy) получает hostile первым). Пустое значение - торговец не покупает
+--   af    = clamp(e + (f - e) * rf, min(f, e), max(f, e)); af == 0 - не покупает
+--   price = clamp(floor(floor(cost * cf * af) * discount), 1, 1000000)
+--
+-- Кроме формулы движка - проверка окна торговли (UIActorMenuTrade): предмет с состоянием ниже
+-- buy_item_condition_factor торговца он не берёт. Сверх формулы - настройки аддона: price_mode = flat
+-- (cost * cf * flat_factor) и множитель price_mult поверх любого режима (баланс).
+--
+-- Контекст торговца (trader_ctx) собирается один раз на продажу: файл торговли, профиль, отношение, скидка.
+
+local log = gwd_companion_extended_common.log
+local setting = gwd_companion_extended_common.setting
+local setting_string = gwd_companion_extended_common.setting_string
+
+-- Файл торговли сим-торговца без своего файла (как trade_manager: TRADE_SPAWN_ON_SMART)
+TRADE_FALLBACK = "misc\\trade\\trade_spawn_on_smart.ltx"
+PRICE_MAX = 1000000
+
+-- Факторы профилей по (файл торговли, профиль, trade_section торговца, секция): секции ltx не меняются за игру
+local factor_cache = {}
+
+----------------------------------------------------------------------------------------------------------------------
+-- Формула
+----------------------------------------------------------------------------------------------------------------------
+-- Движок считает в float (32 бита), Lua - в double. На границе целого floor от double и от float расходится (стенд:
+-- 9000 * 0.56 даёт 5039.999... в double и ровно 5040 во float - цена на 2 руб. меньше после скидки). Поэтому каждое
+-- действие формулы округляется до float32, как в движке: f32 - округление double до ближайшего float (к чётному)
+local frexp, ldexp, floor = math.frexp, math.ldexp, math.floor
+local F32_MANT = 16777216 -- 2^24
+
+function f32(x)
+  if x == 0 or x ~= x then
+    return x
+  end
+  local m, e = frexp(x)
+  local scaled = m * F32_MANT
+  local r = floor(scaled + 0.5)
+  if r - scaled == 0.5 and r % 2 == 1 then
+    r = r - 1 -- ровно посередине - к чётному
+  end
+  return ldexp(r, e - 24)
+end
+
+-- Фактор состояния: «мёртвая» вещь - 10% цены, целая - 100% (powf(cond * 0.9 + 0.1, 0.75))
+function condition_factor(cond)
+  cond = f32(gwd_companion_extended_common.clamp(tonumber(cond) or 1, 0, 1))
+  return f32(f32(f32(cond * f32(0.9)) + f32(0.1)) ^ 0.75)
+end
+
+-- Фактор действия по отношению торговца к игроку (attitude - general_goodwill торговца к актору); ветки - как в
+-- trade2.cpp (обе дают e + (f - e) * rf, но округление float у них разное)
+function action_factor(f, e, attitude)
+  f, e = f32(f), f32(e)
+  local rf = gwd_companion_extended_common.clamp(f32(f32((attitude or 0) + 1000) / 2000), 0, 1)
+  local af
+  if f <= e then
+    af = f32(f + f32(f32(e - f) * f32(1 - rf)))
+  else
+    af = f32(e + f32(f32(f - e) * rf))
+  end
+  return gwd_companion_extended_common.clamp(af, math.min(f, e), math.max(f, e))
+end
+
+-- Цена по формуле движка. f, e - факторы профиля (nil - не покупает); discount - скидка покупки торговца (1 - нет)
+function formula(cost, cond, f, e, attitude, discount)
+  if f == nil or e == nil then
+    return 0
+  end
+  local af = action_factor(f, e, attitude)
+  if af == 0 then
+    return 0
+  end
+  local result = floor(f32(f32(f32(cost) * condition_factor(cond)) * af))
+  result = floor(f32(f32(result) * f32(discount or 1)))
+  return gwd_companion_extended_common.clamp(result, 1, PRICE_MAX)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Профиль торговца
+----------------------------------------------------------------------------------------------------------------------
+-- "0.2, 0.1" -> 0.2, 0.1; "0.3" -> 0.3, 0.3 (как CTradeParameters::process: второго числа нет - первое)
+function parse_factors(value)
+  local a, b = string.match(value or "", "^%s*([^,%s]+)%s*,%s*([^,%s]+)")
+  if not a then
+    a = string.match(value or "", "^%s*([^,%s]+)")
+    b = a
+  end
+  return tonumber(a), tonumber(b)
+end
+
+-- Умолчание движка для секции вне профиля: [<trade_section>] buy_price_factor_hostile / _friendly
+local function default_factors(trade_section)
+  local ini = system_ini()
+  local sec = trade_section or "trade"
+  local f = ini:r_float_ex(sec, "buy_price_factor_hostile") or 0.05
+  local e = ini:r_float_ex(sec, "buy_price_factor_friendly") or 0.05
+  return f, e
+end
+
+-- Факторы (f, e) профиля для секции предмета; nil - торговец её не покупает (пустое значение в профиле)
+function profile_factors(ctx, section)
+  -- trade_section в ключе: секции вне профиля берут умолчание из [trade_section] торговца, у торговцев оно разное
+  local key = ctx.cfg .. "|" .. ctx.profile .. "|" .. tostring(ctx.trade_section) .. "|" .. section
+  local cached = factor_cache[key]
+  if cached ~= nil then
+    if cached == false then
+      return nil
+    end
+    return cached[1], cached[2]
+  end
+  local ini = ctx.ini
+  local f, e
+  if ini and ini:section_exist(ctx.profile) and ini:line_exist(ctx.profile, section) then
+    local value = ini:r_string_ex(ctx.profile, section)
+    if value ~= nil and value ~= "" then
+      f, e = parse_factors(value)
+    end
+  else
+    f, e = default_factors(ctx.trade_section)
+  end
+  if f == nil or e == nil then
+    factor_cache[key] = false
+    return nil
+  end
+  factor_cache[key] = {f, e}
+  return f, e
+end
+
+-- Секция профиля из condlist (buy_condition торговца); npc - торговец онлайн или nil
+local function pick_from_condlist(ini, key, npc)
+  local str = ini and ini:r_string_ex("trader", key)
+  if str == nil or str == "" then
+    return nil
+  end
+  local condlist = xr_logic.parse_condlist(npc or db.actor, "trader", key, str)
+  local sect = condlist and xr_logic.pick_section_from_condlist(db.actor, npc, condlist)
+  if sect == nil or sect == "" or sect == "nil" then
+    return nil
+  end
+  return sect
+end
+
+-- Скидка покупки по файлу торговли (как trade_manager.get_buy_discount, но без состояния trade_manager: для
+-- торговца не онлайн)
+local function discount_of(ini)
+  local sect = pick_from_condlist(ini, "discounts", nil)
+  if not sect then
+    return 1
+  end
+  return ini:r_float_ex(sect, "buy") or 1
+end
+
+-- Отношение торговца к игроку без онлайн-объекта: группировка торговца к актору лично + группировка к группировке
+-- актора (GetAttitude движка ещё прибавляет личное отношение, ранг и репутацию - у офлайн-торговца их нет;
+-- приближение - в README и журнале плана)
+local function offline_attitude(faction)
+  if not faction then
+    return 0
+  end
+  local actor_comm = db.actor and db.actor:character_community() or utils.actor_base_faction()
+  local g = relation_registry.community_goodwill(faction, 0) or 0
+  local r = actor_comm and relation_registry.community_relation(faction, actor_comm) or 0
+  return g + r
+end
+
+-- Файл торговли онлайн-торговца - тот же, что выбрал xr_logic при активации его логики (trade_manager.resolve_trade_ini
+-- по ключу trade логики)
+local function online_trade_cfg(npc)
+  local st = db.storage[npc:id()]
+  local ini = st and st.ini
+  local section_logic = st and st.section_logic
+  local trade_ini = ini and section_logic and ini:r_string_ex(section_logic, "trade")
+  return trade_manager.resolve_trade_ini(npc, trade_ini, ini, section_logic)
+end
+
+-- Контекст торговца для цены.
+--   trader - онлайн-объект торговца (game_object) или nil;
+--   faction - группировка торговца (для файла торговли и отношения без онлайн-объекта).
+-- Возвращает {cfg, ini, profile, trade_section, attitude, discount, cond_factor, online} или nil - нет файла торговли
+function trader_ctx(trader, faction)
+  local cfg
+  if trader then
+    cfg = online_trade_cfg(trader)
+  else
+    cfg = faction and utils.get_community_trade_ini(faction) or TRADE_FALLBACK
+  end
+  local ini = cfg and utils.ini_cached(cfg)
+  if not (ini and ini:section_exist("trader")) then
+    gwd_companion_extended_common.warn("price: no trade config [%s] for the trader %s (%s)", tostring(cfg),
+      tostring(trader and trader:name()), tostring(faction))
+    return nil
+  end
+  local profile = pick_from_condlist(ini, "buy_condition", trader)
+  if not profile then
+    gwd_companion_extended_common.warn("price: no buy_condition in [%s]", tostring(cfg))
+    return nil
+  end
+  local cond_factor = tonumber(pick_from_condlist(ini, "buy_item_condition_factor", trader))
+    or setting("min_condition", 0.3)
+  local ctx = {
+    cfg = cfg,
+    ini = ini,
+    profile = profile,
+    cond_factor = cond_factor,
+    online = trader ~= nil
+  }
+  if trader then
+    ctx.trade_section = system_ini():r_string_ex(trader:section(), "trade_section") or "trade"
+    ctx.attitude = trader:general_goodwill(db.actor)
+    -- скидка, которую движок берёт у trade_manager (у торговца без состояния trade_manager - 1, как в движке)
+    ctx.discount = trade_manager.get_buy_discount(trader:id())
+  else
+    ctx.trade_section = "trade"
+    ctx.attitude = offline_attitude(faction)
+    ctx.discount = discount_of(ini)
+  end
+  log("price: trader ctx %s: cfg %s, profile %s, attitude %s, discount %s, cond %s", tostring(trader and trader:name()
+    or faction), cfg, profile, tostring(ctx.attitude), tostring(ctx.discount), tostring(cond_factor))
+  return ctx
+end
+
+-- Цена предмета у торговца ctx: секция, базовая цена (item:cost() онлайн) и состояние. 0 - торговец не купит
+function price(ctx, section, cost, cond)
+  if not ctx or not section or not cost or cost <= 0 then
+    return 0
+  end
+  cond = tonumber(cond) or 1
+  if cond < (ctx.cond_factor or 0) then
+    return 0
+  end
+  local f, e = profile_factors(ctx, section)
+  if f == nil then
+    return 0
+  end
+  local result
+  if setting_string("price_mode", "trader") == "flat" then
+    result = floor(cost * condition_factor(cond) * setting("flat_factor", 0.3))
+  else
+    result = formula(cost, cond, f, e, ctx.attitude, ctx.discount)
+  end
+  if result <= 0 then
+    return 0
+  end
+  result = math.floor(result * setting("price_mult", 1))
+  return gwd_companion_extended_common.clamp(result, 1, PRICE_MAX)
+end
+
+-- Сбросить кэш факторов (новая партия: DLTX мог поменять профили)
+function reset_cache()
+  factor_cache = {}
+end

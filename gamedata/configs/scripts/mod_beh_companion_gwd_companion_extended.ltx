@@ -1,0 +1,11 @@
+; DLTX-патч scripts\beh_companion.ltx (логика напарников базы) аддона gwd_companion_extended. UTF-8 без BOM, LF.
+; setup_companion_logic базы всегда грузит логику напарника из этого файла и после загрузки сейва активирует
+; сохранённую секцию - поэтому секция поручения лежит здесь, а не в своём файле.
+
+; Командир отряда в поручении «сбегай к торговцу» (схема gwd_companion_extended_errand, gwd_companion_extended_scheme.script).
+; От beh@general - разговор (meet), правила боя напарника (combat_ignore_cond), диалоги. Цель, фазу и точку схема
+; берёт из состояния аддона, не отсюда.
+[gwd_companion_extended_errand@go]:beh@general
+corpse_detection_enabled = false  ; в поручении не обыскивает трупы (В13)
+gather_items_enabled     = false  ; и не подбирает вещи (В13)
+help_wounded_enabled     = false  ; и не отвлекается на раненых

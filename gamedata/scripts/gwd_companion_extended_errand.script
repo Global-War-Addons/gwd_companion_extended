@@ -1,0 +1,991 @@
+-- gwd_companion_extended_errand - поручение «сбегай к торговцу»: машина состояний, продажа, деление денег, сейв.
+--
+-- Поручение даётся отряду-напарнику целиком (решение В5): идёт весь отряд собеседника. Отряд остаётся напарником
+-- (axr_companions.companion_squads) на всё поручение - напарники не стоят на борде смарта, поэтому лимиты населения
+-- базы (check_owner, smart_control, упаковка гарнизона, мета-бой) их не видят и не удаляют.
+--
+-- Фазы (rec.phase):
+--   go_local     онлайн: командир в секции gwd_companion_extended_errand@go бежит к точке у торговца на уровне игрока; бойцы идут за
+--                командиром штатно (beh@base, target = commander);
+--   trading      онлайн: командир стоит лицом к торговцу trade_wait_game_min игровых минут, потом продажа отряда,
+--                сообщение в ПДА и возврат к игроку;
+--   go_exit      онлайн: командир бежит по игровому графу к базе соседней локации; скрылся из виду и дальше
+--                exit_hide_dist (или дошёл до перехода - ближе exit_reach_dist, хоть игрок его и видит; или прошло
+--                exit_timeout_sec, или игрок уходит с уровня) - продажа, сообщение, деньги
+--                (В7: до ухода в офлайн), затем перенос отряда к базе (TeleportSquad сам уводит онлайн-объекты в офлайн);
+--   transit      офлайн у базы соседней локации: таймер «в пути» (расстояние / offline_speed);
+--   wait_at_base офлайн (или онлайн, если игрок пришёл на уровень базы): ждёт. Игрок на уровне базы или не дальше
+--                return_rings переходов - поручение кончается, отряд снова обычный напарник (В11).
+-- Конец поручения (finish) - «return» плана: прежние флаги восстановлены, командир снова в beh@base, отряд догоняет
+-- игрока штатно (онлайн - бегом, офлайн - движение напарника к актору).
+--
+-- Флаги на время поручения:
+--   - se-var companion_cannot_teleport командира (axr_companions): отряд не телепортируется за игроком при смене
+--     уровня, офлайн стоит на месте (sim_squad_scripted.get_script_target -> self.id). Прежнее значение
+--     восстанавливается в конце;
+--   - инфопоршень npcx_beh_wait командира: цепочка actor_squad других отрядов-напарников (axr_beh) пропускает отряд в
+--     поручении - второй отряд не побежит за ушедшим (риск Р2). Бойцы его не получают: их beh@general остаётся
+--     beh_move за командиром;
+--   - инфопоршни npcx_beh_gather_items / npcx_beh_loot_corpses бойцов сняты (В13: в поручении не обыскивают трупы и
+--     не подбирают вещи), в конце возвращаются как были. Бронь трупа (xr_corpse_detection: corpse_already_selected)
+--     снимается сразу при старте, а не через 2 с на следующем скане базы. Пока отряд онлайн, step раз в poll_ms
+--     держит флаги снятыми (keep_loot_off): боец, вышедший в онлайн после старта, или флаг, вернувшийся мимо хуков
+--     (другой аддон, квест), - снова сняты, прежнее значение бойца запоминается один раз.
+-- Инфопоршни офлайн-НПС не поменять (у alife() только has_info), поэтому конец поручения, пока отряд офлайн, оставляет
+-- запись pending[id НПС]: флаги вернутся, когда НПС выйдет в онлайн. Пока запись командира есть, при смене уровня
+-- игроком отряд переносится к нему так же, как это делает axr_companions (у командира ещё стоит npcx_beh_wait, и база
+-- его не переносит). Отряд, чьё поручение кончилось в самом on_level_changing (продавать нечего), переносит база:
+-- аддон подписан на on_level_changing с приоритетом выше, чем у axr_companions, и флаги к её проверке уже сняты.
+--
+-- Приказы всем напарникам «жди» / «за мной» / «иди в точку» (клавиши, быстрое меню, ПДА, диалог) бойцов отряда в
+-- поручении не трогают: хуки на axr_companions.set_companion_to_wait_state / set_companion_to_follow_state и
+-- axr_fight_from_cover.set_fight_from_point (gwd_companion_extended_main) зовут order_hook. Иначе «жди» оставил бы бойцов
+-- на месте, а «за мной» снял бы с командира npcx_beh_wait. Так же - переключатели «обыскивать трупы» / «подбирать
+-- вещи» (клавиша companion_cycle_looting, быстрое меню, ПДА): axr_companions.switch_companion_loot_corpses /
+-- switch_companion_gather_items (order_hook) и set_companion_squad_loot_mode / set_companion_squad_gather_mode
+-- (squad_order_hook). Иначе переключатель вернул бы бойцу снятый флаг, и он побежал бы к трупу посреди поручения.
+--
+-- Продажа (sell_squad): у каждого живого онлайн-бойца - его найденное (gwd_companion_extended_loot), цена - формула
+-- торговца (gwd_companion_extended_price). Предметы удаляются (В8). Доля НПС (rec.share) - каждому бойцу от его
+-- проданного (floor), ему в кошелёк (В6); игроку - остаток. Сообщение одно, от командира (решение 2026-11-14).
+
+local common = gwd_companion_extended_common
+local loot = gwd_companion_extended_loot
+local price = gwd_companion_extended_price
+local route = gwd_companion_extended_route
+local log = common.log
+local setting = common.setting
+
+ACTIVE_SECTION = "gwd_companion_extended_errand@go"
+BASE_SECTION = "beh@base"
+WAIT_SPOT = "green_location"
+
+-- Онлайн-фазы: командир в секции поручения
+ONLINE_PHASES = {go_local = true, trading = true, go_exit = true}
+
+-- Поручения: [id отряда] = rec. Время - таблицами utils.CTime_to_table; поля с "_" в начале в сейв не идут
+errands = {}
+-- Перерывы: [id отряда] = {refuse = таблица времени отказа, errand = таблица конца поручения}
+cooldowns = {}
+-- Флаги, которые вернуть, когда НПС выйдет в онлайн: [id НПС] = {name, unwait, gather, corpses, squad_id}
+pending = {}
+
+-- Состояние загружено (load_state или первый апдейт новой игры): до этого схема не снимает «чужое» поручение
+local ready = false
+local next_poll = 0
+local next_prune = 0
+local SAVE_VERSION = 1
+
+----------------------------------------------------------------------------------------------------------------------
+-- Доступ
+----------------------------------------------------------------------------------------------------------------------
+function is_ready()
+  return ready
+end
+
+function get(squad_id)
+  return squad_id and errands[squad_id]
+end
+
+-- Поручение отряда НПС: rec, отряд (серверный объект)
+function of_npc(npc)
+  local squad = npc and get_object_squad(npc)
+  return squad and errands[squad.id], squad
+end
+
+-- Перерыв идёт: kind - "refuse" (после отказа) или "errand" (после поручения, В12)
+function on_cooldown(squad_id, kind)
+  local c = cooldowns[squad_id]
+  local t = c and c[kind]
+  if not t then
+    return false
+  end
+  local key = kind == "refuse" and "refuse_cooldown_game_min" or "errand_cooldown_game_min"
+  local def = kind == "refuse" and 60 or 30
+  return not common.elapsed(t, setting(key, def) * 60)
+end
+
+function set_cooldown(squad_id, kind)
+  cooldowns[squad_id] = cooldowns[squad_id] or {}
+  cooldowns[squad_id][kind] = common.now_table()
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Флаги напарника
+----------------------------------------------------------------------------------------------------------------------
+local function se_var(id, name, key)
+  return utils.se_obj_load_var(id, name, key)
+end
+
+local function set_teleport_block(id, name, on)
+  utils.se_obj_save_var(id, name, "companion_cannot_teleport", on and true or nil)
+end
+
+-- Снять с бойца обыск и подбор, запомнив прежнее (В13)
+local function loot_off(npc)
+  local prev = {gather = npc:has_info("npcx_beh_gather_items"), corpses = npc:has_info("npcx_beh_loot_corpses")}
+  npc:disable_info_portion("npcx_beh_gather_items")
+  npc:disable_info_portion("npcx_beh_loot_corpses")
+  return prev
+end
+
+-- Снять бронь трупа, который боец выбрал для обыска (xr_corpse_detection базы: бронь держит труп за ним, пока он сам
+-- её не снимет; без флага обыска база снимает её только на следующем скане, раз в 2 с). Нет брони - ничего не делает
+local function release_corpse(npc)
+  if xr_corpse_detection and xr_corpse_detection.release_corpse_booking then
+    xr_corpse_detection.release_corpse_booking(npc:id(), "is on an errand")
+  end
+end
+
+-- Держать у онлайн-бойцов отряда обыск и подбор снятыми (В13), пока идёт поручение: боец вышел в онлайн после старта
+-- (его прежние флаги запоминаются здесь, один раз) или флаг вернул кто-то мимо хуков приказов (другой аддон, квест)
+local function keep_loot_off(squad, rec)
+  for _, m in ipairs(common.online_members(squad)) do
+    local npc = m.npc
+    if npc:has_info("npcx_beh_gather_items") or npc:has_info("npcx_beh_loot_corpses") then
+      local p = loot_off(npc)
+      if not rec.members[m.id] then
+        rec.members[m.id] = {name = npc:name(), gather = p.gather, corpses = p.corpses}
+      end
+      log("errand: %s got looting back during the errand - off again", npc:name())
+    end
+    release_corpse(npc)
+  end
+end
+
+-- Вернуть бойцу флаги; p = {unwait, gather, corpses}
+local function restore_npc(npc, p)
+  if p.unwait then
+    npc:disable_info_portion("npcx_beh_wait")
+  end
+  if p.gather then
+    npc:give_info_portion("npcx_beh_gather_items")
+  end
+  if p.corpses then
+    npc:give_info_portion("npcx_beh_loot_corpses")
+  end
+end
+
+-- Переключить секцию логики командира (онлайн); false - нет логики напарника или секции
+local function switch_section(npc, section)
+  local st = db.storage[npc:id()]
+  if not (st and st.ini and st.ini:section_exist(section)) then
+    common.warn("errand: no section [%s] in the logic of %s", section, npc:name())
+    return false
+  end
+  if st.active_section ~= section then
+    xr_logic.switch_to_section(npc, st.ini, section)
+  end
+  return true
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Сообщения
+----------------------------------------------------------------------------------------------------------------------
+-- Сообщение в ПДА от командира (имя и портрет запомнены при старте: в офлайне объекта нет)
+local function news(rec, id, ...)
+  local msg = common.text(id, ...)
+  log("errand: news %s: %s", id, msg)
+  utils.news_params(rec.caption or "", msg, rec.icon or "ui_pda2_mtask_overlay", 0, setting("news_showtime_ms", 10000))
+end
+
+local function base_texts(rec)
+  return common.base_title(rec.base_id), common.level_title(rec.level_id)
+end
+
+local function remove_spot(squad_id)
+  if level.map_has_object_spot(squad_id, WAIT_SPOT) ~= 0 then
+    level.map_remove_object_spot(squad_id, WAIT_SPOT)
+  end
+end
+
+-- Метка ждущего напарника (В11, опция): не сохраняется - ставится заново после загрузки
+local function update_spot(squad_id, rec)
+  if rec.phase == "wait_at_base" and common.wait_spot_enabled() then
+    if level.map_has_object_spot(squad_id, WAIT_SPOT) == 0 then
+      level.map_add_object_spot(squad_id, WAIT_SPOT, common.text("st_gwd_ce_spot_wait", rec.caption or "",
+        common.base_title(rec.base_id)))
+    end
+  else
+    remove_spot(squad_id)
+  end
+end
+
+local function set_phase(rec, phase)
+  log("errand: squad %s phase %s -> %s", tostring(rec.squad_id), tostring(rec.phase), phase)
+  rec.phase = phase
+  rec.phase_since = common.now_table()
+  rec._arrived = nil
+  rec._exit_deadline = nil
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Старт
+----------------------------------------------------------------------------------------------------------------------
+-- Дать поручение отряду НПС npc. opts = {kind = "local" | "remote", base_id, faction, trader_squad_id, level_id,
+-- share}. true - поручение начато
+function start(npc, opts)
+  local squad = common.companion_squad_of(npc)
+  if not squad then
+    return false
+  end
+  if errands[squad.id] then
+    return false
+  end
+  local commander = common.commander_object(squad)
+  if not commander then
+    common.warn("errand: the commander of the squad %s is not online", tostring(squad.id))
+    return false
+  end
+  local st = db.storage[commander:id()]
+  if not (st and st.ini and st.ini:section_exist(ACTIVE_SECTION)) then
+    common.warn("errand: no section [%s] in the logic of %s - the DLTX patch of beh_companion.ltx is missing?",
+      ACTIVE_SECTION, commander:name())
+    return false
+  end
+  local cid, cname = commander:id(), commander:name()
+  local rec = {
+    v = SAVE_VERSION,
+    squad_id = squad.id,
+    kind = opts.kind,
+    base_id = opts.base_id,
+    faction = opts.faction,
+    trader_squad_id = opts.trader_squad_id,
+    level_id = opts.level_id,
+    share = opts.share,
+    commander_id = cid,
+    commander_name = cname,
+    caption = commander:character_name(),
+    icon = commander:character_icon(),
+    prev_teleport = se_var(cid, cname, "companion_cannot_teleport") == true,
+    started = common.now_table(),
+    members = {}
+  }
+  -- весь отряд - в режим «следовать» (снимает «ждать» и точку боя из укрытия), потом снять обыск и подбор
+  axr_companions.set_companion_squad_move_mode(2, commander, squad)
+  for _, m in ipairs(common.online_members(squad)) do
+    local p = loot_off(m.npc)
+    rec.members[m.id] = {name = m.npc:name(), gather = p.gather, corpses = p.corpses}
+    release_corpse(m.npc)
+  end
+  set_teleport_block(cid, cname, true)
+  commander:give_info_portion("npcx_beh_wait")
+  set_phase(rec, opts.kind == "local" and "go_local" or "go_exit")
+  errands[squad.id] = rec
+  switch_section(commander, ACTIVE_SECTION)
+  log("errand: started %s for the squad %s (commander %s): base %s (%s), trader squad %s, share %s", rec.kind,
+    tostring(squad.id), cname, tostring(rec.base_id), tostring(rec.faction), tostring(rec.trader_squad_id),
+    tostring(rec.share))
+  return true
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Конец
+----------------------------------------------------------------------------------------------------------------------
+-- Поручение кончилось (reason - для лога; "done" - обычный конец: ставит перерыв В12). opts.keep_var - не трогать
+-- companion_cannot_teleport (отряд уволен: база уже стёрла флаг)
+function finish(squad_id, reason, opts)
+  local rec = errands[squad_id]
+  if not rec then
+    return
+  end
+  errands[squad_id] = nil
+  remove_spot(squad_id)
+  local squad = alife_object(squad_id)
+  if squad and IsSquad(squad) then
+    -- флаг телепорта: на нынешнем командире и на записанном в поручении, если это другой НПС (командир сменился, а
+    -- запись ещё не догнала - ensure_commander ждёт его онлайн-объект)
+    if not (opts and opts.keep_var) and not rec.prev_teleport then
+      local cid = squad:commander_id()
+      for _, id in ipairs({cid, rec.commander_id ~= cid and rec.commander_id or nil}) do
+        local se_c = id ~= MAX_COUNT_ID_SIZE and alife_object(id)
+        if se_c then
+          set_teleport_block(se_c.id, se_c:name(), false)
+        end
+      end
+    end
+    local members = common.member_ids(squad)
+    members[rec.commander_id] = true
+    for id in pairs(members) do
+      local m = rec.members[id] or {}
+      local p = {unwait = id == rec.commander_id or nil, gather = m.gather, corpses = m.corpses}
+      local st = db.storage[id]
+      local npc = st and st.object
+      local se = alife_object(id)
+      if npc and npc:alive() then
+        restore_npc(npc, p)
+        if p.unwait and st.beh then
+          -- точка «иди туда» (axr_companions.move_to_point пишет её командиру прямо в st.beh, хуком это не
+          -- перехватить) после поручения не нужна: start её тоже снимает (set_companion_squad_move_mode)
+          st.beh.rally_lvid = nil
+        end
+        if st.active_section == ACTIVE_SECTION then
+          switch_section(npc, BASE_SECTION)
+        end
+      elseif se and se.alive and se:alive() and (p.unwait or p.gather or p.corpses) then
+        -- мёртвому (прежний командир погиб, а запись не обновилась) флаги не нужны: иначе запись жила бы, пока лежит
+        -- труп, и on_level_changing таскал бы отряд за игроком вопреки его приказу «жди»
+        pending[id] = {name = se:name(), unwait = p.unwait, gather = p.gather, corpses = p.corpses,
+          squad_id = squad_id}
+      end
+    end
+  end
+  if reason == "done" then
+    set_cooldown(squad_id, "errand")
+  end
+  log("errand: finished for the squad %s: %s", tostring(squad_id), tostring(reason))
+end
+
+-- Снять запись без восстановления (отряда больше нет)
+local function drop(squad_id, reason)
+  errands[squad_id] = nil
+  remove_spot(squad_id)
+  log("errand: dropped for the squad %s: %s", tostring(squad_id), tostring(reason))
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Продажа и деньги
+----------------------------------------------------------------------------------------------------------------------
+-- Разделить выручку: members = {{sum = выручка бойца}, ...}, share - доля НПС. Каждому бойцу floor(sum * share) (поле
+-- cut), игроку - остаток. Возвращает total, actor, npc
+function split(members, share)
+  -- доля вне 0..1 (испорченный сейв, чужой DLTX) дала бы игроку минус или НПС больше выручки
+  share = common.clamp01(share)
+  local total, npc_total = 0, 0
+  for _, m in ipairs(members) do
+    m.cut = math.floor(m.sum * share)
+    total = total + m.sum
+    npc_total = npc_total + m.cut
+  end
+  return total, total - npc_total, npc_total
+end
+
+-- Наценка союзного отряда (решение разработчика 2026-11-15): группировка отряда союзна группировке игрока, но не она
+-- сама - allied_sell_markup из settings.ltx (0.1 = цена x1.10); иначе 0
+function allied_markup(squad)
+  local faction = squad and squad:get_squad_community()
+  if faction == nil or faction == utils.actor_base_faction() or not common.friendly_faction(faction) then
+    return 0
+  end
+  return math.max(setting("allied_sell_markup", 0.1), 0)
+end
+
+-- Продать всех живых онлайн-бойцов отряда торговцу ctx (что - gwd_companion_extended_loot.pick_sellable: оружие, броня и
+-- шлемы из рюкзака, излишек медицины и прочее найденное); доля НПС share.
+--   - Вещь из продаваемого набора, которую торговец не берёт по износу (состояние ниже его buy_item_condition_factor),
+--     удаляется - как будто боец её выкинул (решение 2026-11-14): в лог «discarded», в сообщение - ничего. Удаление -
+--     alife_release(серверный объект, true), как и проданных вещей и предметов, которые забирают задания базы
+--     (utils.take_actor_items). safe_release_manager для этого не годится: он отмечает для плагина gw_release тела,
+--     отряды и брошенные в мире вещи, которые тот удаляет позже, по расстоянию и защите.
+--   - Цена 0 (нет в списке закупки торговца) - вещь остаётся у бойца (в лог).
+--   - Помеченное «Не продавать» идёт в счёт kept, медицина, которую боец оставил себе, - в счёт medicine.
+--   - Союзный отряд (allied_markup) продаёт с наценкой: цена каждой вещи x (1 + наценка); прибавка - в res.markup_sum.
+-- Возвращает {items, total, actor, npc, rejected, discarded, kept, medicine, members, markup, markup_sum}
+function sell_squad(squad, ctx, share)
+  local res = {items = 0, total = 0, actor = 0, npc = 0, rejected = 0, discarded = 0, kept = 0, medicine = 0,
+    members = {}, markup = 0, markup_sum = 0}
+  if not ctx then
+    return res
+  end
+  -- союзный отряд (группировка союзна группировке игрока, но не она сама) продаёт с наценкой allied_sell_markup:
+  -- цена каждой вещи x (1 + наценка), вниз до целого
+  res.markup = allied_markup(squad)
+  for _, m in ipairs(common.online_members(squad)) do
+    local sum, n = 0, 0
+    local picks, rejected, kept = loot.pick_sellable(m.npc, ctx.cond_factor)
+    -- что осталось у бойца и почему (снаряжение, «Не продавать», своя медицина) - в лог; счёт - для сообщения
+    local med_left = {}
+    for _, k in ipairs(kept) do
+      if k.why == "kept" then
+        res.kept = res.kept + 1
+        log("errand: %s keeps %s: kept", m.npc:name(), k.section)
+      elseif k.why == "medicine" then
+        res.medicine = res.medicine + 1
+        med_left[k.section] = (med_left[k.section] or 0) + 1
+      else
+        log("errand: %s keeps %s: %s", m.npc:name(), k.section, k.why)
+      end
+    end
+    for sec, left in pairs(med_left) do
+      log("errand: %s keeps %s: medicine (%s left)", m.npc:name(), sec, tostring(left))
+    end
+    for _, pick in ipairs(rejected) do
+      local se = alife_object(pick.id)
+      if se then
+        log("errand: %s discarded %s: condition %s below %s of the trader", m.npc:name(), pick.section,
+          string.format("%.2f", pick.item:condition()), tostring(ctx.cond_factor))
+        alife_release(se, true)
+        if loot.counted(m.id, pick.section) > 0 then
+          loot.consume(m.id, pick.section)
+        end
+        res.discarded = res.discarded + 1
+      end
+    end
+    for _, pick in ipairs(picks) do
+      local p = price.price(ctx, pick.section, pick.item:cost(), pick.item:condition())
+      if p > 0 and res.markup > 0 then
+        local marked = math.floor(p * (1 + res.markup))
+        res.markup_sum = res.markup_sum + (marked - p)
+        p = marked
+      end
+      local se = p > 0 and alife_object(pick.id)
+      if se then
+        alife_release(se, true)
+        if loot.counted(m.id, pick.section) > 0 then
+          loot.consume(m.id, pick.section)
+        end
+        sum = sum + p
+        n = n + 1
+      elseif p <= 0 then
+        res.rejected = res.rejected + 1
+        log("errand: %s keeps %s: the trader does not buy it", m.npc:name(), pick.section)
+      end
+    end
+    if n > 0 then
+      res.members[#res.members + 1] = {id = m.id, npc = m.npc, sum = sum, n = n}
+      res.items = res.items + n
+    end
+  end
+  res.total, res.actor, res.npc = split(res.members, share)
+  if res.actor > 0 then
+    db.actor:give_money(res.actor)
+  end
+  for _, m in ipairs(res.members) do
+    if m.cut > 0 then
+      m.npc:give_money(m.cut)
+    end
+    log("errand: sold by %s: %s item(s) for %s, his cut %s", m.npc:name(), tostring(m.n), tostring(m.sum),
+      tostring(m.cut))
+  end
+  log("errand: the squad %s sold %s item(s) for %s: actor %s, npcs %s; discarded (worn) %s, not bought %s, kept %s, "
+    .. "medicine left %s", tostring(squad.id), tostring(res.items), tostring(res.total), tostring(res.actor),
+    tostring(res.npc), tostring(res.discarded), tostring(res.rejected), tostring(res.kept), tostring(res.medicine))
+  if res.markup > 0 then
+    log("errand: the squad %s is allied (%s): markup %s, +%s in the total", tostring(squad.id),
+      tostring(squad:get_squad_community()), tostring(res.markup), tostring(res.markup_sum))
+  end
+  return res
+end
+
+-- Сообщение о продаже: основной текст id (подстановки ...) и приписки «Не продавал, что ты пометил: N шт.» и
+-- «Медицину оставил себе: N шт.», если такие вещи есть (выкинутое по износу в сообщение не пишется - только в лог)
+local function news_sold(rec, res, id, ...)
+  local msg = common.text(id, ...)
+  if res.kept > 0 then
+    msg = msg .. " " .. common.text("st_gwd_ce_news_kept", res.kept)
+  end
+  if res.medicine > 0 then
+    msg = msg .. " " .. common.text("st_gwd_ce_news_medicine", res.medicine)
+  end
+  if res.markup_sum and res.markup_sum > 0 then
+    msg = msg .. " " .. common.text("st_gwd_ce_news_markup", math.floor(res.markup * 100 + 0.5), res.markup_sum)
+  end
+  log("errand: news %s: %s", id, msg)
+  utils.news_params(rec.caption or "", msg, rec.icon or "ui_pda2_mtask_overlay", 0, setting("news_showtime_ms", 10000))
+end
+
+-- Онлайн-объект торговца поручения (командир отряда торговца) или nil
+function trader_object(rec)
+  local squad = rec.trader_squad_id and alife_object(rec.trader_squad_id)
+  if not (squad and IsSquad(squad)) then
+    return nil
+  end
+  local st = db.storage[squad:commander_id()]
+  local npc = st and st.object
+  if npc and npc:alive() then
+    return npc
+  end
+  return nil
+end
+
+-- Торговец поручения на месте: отряд торговца жив (или упакован с гарнизоном для дальней базы), база ещё «наша».
+-- Отряд торговца сменился (распаковка гарнизона) - id обновляется
+function trader_ok(rec)
+  local c = route.base_candidate(rec.base_id, rec.kind == "local")
+  if not c then
+    return false
+  end
+  rec.faction = c.faction
+  if c.trader_squad_id then
+    rec.trader_squad_id = c.trader_squad_id
+  end
+  return true
+end
+
+-- Продажа рядом с торговцем (онлайн-ветка) и конец поручения
+local function complete_local(squad, rec)
+  local trader = trader_object(rec)
+  local ctx = price.trader_ctx(trader, rec.faction)
+  local res = sell_squad(squad, ctx, rec.share)
+  local base = common.base_title(rec.base_id)
+  if res.items > 0 then
+    news_sold(rec, res, "st_gwd_ce_news_sold_local", base, res.items, res.total, res.actor)
+  else
+    news_sold(rec, res, "st_gwd_ce_news_nothing", base)
+  end
+  finish(squad.id, "done")
+end
+
+-- Перенести отряд к базе (TeleportSquad уводит онлайн-объекты в офлайн сам)
+local function move_to_base(squad, rec)
+  local se_base = alife_object(rec.base_id)
+  if not se_base then
+    return false
+  end
+  TeleportSquad(squad, se_base.position, se_base.m_level_vertex_id, se_base.m_game_vertex_id)
+  return true
+end
+
+-- Уход на соседнюю локацию: продажа (В7 - до офлайна), сообщение, командир - в beh@base, перенос к базе, таймер
+local function depart(squad, rec)
+  local ctx = price.trader_ctx(nil, rec.faction)
+  local res = sell_squad(squad, ctx, rec.share)
+  local base, lvl = base_texts(rec)
+  if res.items > 0 then
+    news_sold(rec, res, "st_gwd_ce_news_sold_remote", base, lvl, res.items, res.total, res.actor)
+  else
+    news_sold(rec, res, "st_gwd_ce_news_nothing", base)
+    finish(squad.id, "nothing to sell")
+    return
+  end
+  local commander = common.commander_object(squad)
+  if commander then
+    switch_section(commander, BASE_SECTION)
+  end
+  rec.transit_sec = route.travel_seconds(squad, rec.base_id)
+  rec.sold = {items = res.items, total = res.total, actor = res.actor, npc = res.npc}
+  set_phase(rec, "transit")
+  if not move_to_base(squad, rec) then
+    finish(squad.id, "no base")
+  end
+end
+
+-- Игрок уходит с уровня, а отряд в онлайн-фазе у торговца уровня: продать сейчас (объекты ещё онлайн), отряд ждёт
+-- на базе
+local function sell_on_leave(squad, rec)
+  local trader = trader_object(rec)
+  local ctx = price.trader_ctx(trader, rec.faction)
+  local res = sell_squad(squad, ctx, rec.share)
+  local base = common.base_title(rec.base_id)
+  if res.items > 0 then
+    news_sold(rec, res, "st_gwd_ce_news_sold_left", base, res.items, res.total, res.actor)
+  else
+    news(rec, "st_gwd_ce_news_wait", base, common.level_title(rec.level_id))
+  end
+  rec.sold = {items = res.items, total = res.total, actor = res.actor, npc = res.npc}
+  local commander = common.commander_object(squad)
+  if commander then
+    switch_section(commander, BASE_SECTION)
+  end
+  set_phase(rec, "wait_at_base")
+  move_to_base(squad, rec)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Апдейт
+----------------------------------------------------------------------------------------------------------------------
+-- Игрок близко к базе поручения: на её уровне или не дальше return_rings переходов (В11)
+function actor_near(rec)
+  local lvl = common.actor_level()
+  if lvl == nil or rec.level_id == nil then
+    return false
+  end
+  if lvl == rec.level_id then
+    return true
+  end
+  local rings = math.floor(setting("return_rings", 1))
+  local d = common.level_rings(rec.level_id, lvl, rings)
+  return d ~= nil and d <= rings
+end
+
+-- Командир сменился (прежний погиб): флаги поручения - новому
+local function ensure_commander(squad, rec)
+  local cid = squad:commander_id()
+  if cid == rec.commander_id or cid == nil or cid == MAX_COUNT_ID_SIZE then
+    return
+  end
+  local se_c = alife_object(cid)
+  if not se_c then
+    return
+  end
+  set_teleport_block(cid, se_c:name(), true)
+  local st = db.storage[cid]
+  local npc = st and st.object
+  if ONLINE_PHASES[rec.phase] and squad.online and not (npc and npc:alive()) then
+    -- онлайн-фаза, а объекта нового командира ещё нет: запись не менять, пока он не появится. Иначе секция поручения
+    -- ему не достанется никогда, и step снимет поручение молча («логику переключил другой», Р8)
+    return
+  end
+  log("errand: the squad %s has a new commander %s (was %s)", tostring(squad.id), tostring(cid),
+    tostring(rec.commander_id))
+  rec.commander_id = cid
+  rec.commander_name = se_c:name()
+  if npc and npc:alive() then
+    rec.caption = npc:character_name()
+    rec.icon = npc:character_icon()
+    npc:give_info_portion("npcx_beh_wait")
+    if ONLINE_PHASES[rec.phase] then
+      switch_section(npc, ACTIVE_SECTION)
+    end
+  end
+end
+
+-- Командир npc у перехода с уровня (go_exit): ближе exit_reach_dist по горизонтали к переходу на следующий уровень
+-- маршрута к базе (route.exit_points; список - поле памяти записи, заново при смене уровня командира). Зовут схема
+-- (остановиться, пока движок не увёл командира через переход одного) и step (уход отряда). true и расстояние
+function at_exit(rec, npc)
+  local lvl = common.level_of(alife_object(npc:id()))
+  if rec._exits == nil or rec._exits_level ~= lvl then
+    rec._exits_level = lvl
+    rec._exits = route.exit_points(lvl, rec.level_id)
+  end
+  local pos = npc:position()
+  local d = route.nearest_exit_dist(rec._exits, pos.x, pos.z)
+  return d ~= nil and d <= setting("exit_reach_dist", 20), d
+end
+
+-- Командира увёл через переход сам движок (go_exit): игровой путь через вершину другого уровня - телепорт
+-- (CMovementManager::teleport -> CALifeUpdateManager::teleport_object): командир ушёл в офлайн на другой уровень один,
+-- отряд онлайн. Не путать с первыми кадрами после загрузки: там серверный объект командира уже онлайн
+local function commander_left_alone(squad)
+  local cid = squad:commander_id()
+  local se_c = cid and cid ~= MAX_COUNT_ID_SIZE and alife_object(cid)
+  if not (se_c and se_c.alive and se_c:alive()) or se_c.online then
+    return false
+  end
+  local lvl = common.level_of(se_c)
+  return lvl ~= nil and lvl ~= common.actor_level()
+end
+
+-- Командир дошёл до точки у торговца (зовёт схема)
+function on_arrived(squad_id)
+  local rec = errands[squad_id]
+  if rec and rec.phase == "go_local" then
+    set_phase(rec, "trading")
+  end
+end
+
+-- Пора проверить базу и торговца (раз в trader_check_sec реального времени; поле памяти - после загрузки сразу)
+local function check_due(rec, tg)
+  if rec._next_trader_check and tg < rec._next_trader_check then
+    return false
+  end
+  rec._next_trader_check = tg + setting("trader_check_sec", 10) * 1000
+  return true
+end
+
+-- База поручения больше не «наша» (В2): владелец известен и это не группировка игрока и не союзная, или владельца нет.
+-- Владелец неизвестен (нет плагина gw_eoc) - не считается
+function base_lost(rec)
+  local owner, known = common.base_owner(rec.base_id)
+  return known == true and not (owner and common.friendly_faction(owner))
+end
+
+-- Поручение без продажи (торговца нет, отряд ушёл в офлайн до торговца): сообщение и конец
+local function abort(squad, rec, id)
+  news(rec, id, common.base_title(rec.base_id))
+  finish(squad.id, id)
+end
+
+local function step(squad_id, rec)
+  local squad = alife_object(squad_id)
+  if not (squad and IsSquad(squad)) or squad:npc_count() == 0 then
+    drop(squad_id, "the squad is gone")
+    return
+  end
+  if axr_companions.companion_squads[squad_id] == nil then
+    -- уволен (диалогом или квестом): флаг телепорта база уже стёрла. false - отряд из сейва ещё не зарегистрирован,
+    -- он всё ещё напарник (axr_companions.is_companion_id)
+    finish(squad_id, "dismissed", {keep_var = true})
+    return
+  end
+  ensure_commander(squad, rec)
+  if squad.online then
+    keep_loot_off(squad, rec)
+  end
+  local phase = rec.phase
+  if ONLINE_PHASES[phase] then
+    if not squad.online then
+      -- отряд ушёл в офлайн без смены уровня игроком (её ловит on_level_changing): вещи при нём
+      abort(squad, rec, "st_gwd_ce_news_interrupted")
+      return
+    end
+    -- логику командира переключил кто-то другой (квест, другой аддон: риск Р8) - поручение снимается
+    local commander = common.commander_object(squad)
+    if not commander then
+      if phase == "go_exit" and commander_left_alone(squad) then
+        -- страховка: схема останавливает командира у перехода (at_exit), но если движок всё же увёл его одного -
+        -- уход отряда как обычно (продают онлайн-бойцы, TeleportSquad переносит к базе весь отряд, командира тоже)
+        log("errand: the commander of the squad %s went through the level changer alone - the squad leaves",
+          tostring(squad_id))
+        depart(squad, rec)
+        return
+      end
+      -- отряд онлайн, а объекта командира ещё нет (первые кадры после загрузки): ждать, не продавать пустым отрядом
+      return
+    end
+    local cst = db.storage[commander:id()]
+    if cst and cst.active_section and cst.active_section ~= ACTIVE_SECTION then
+      finish(squad_id, "the logic of the commander is " .. tostring(cst.active_section))
+      return
+    end
+    local tg = time_global()
+    if check_due(rec, tg) then
+      if base_lost(rec) then
+        abort(squad, rec, "st_gwd_ce_news_base_lost")
+        return
+      end
+      if not trader_ok(rec) then
+        abort(squad, rec, "st_gwd_ce_news_trader_lost")
+        return
+      end
+    end
+    if phase == "trading" then
+      if common.elapsed(rec.phase_since, setting("trade_wait_game_min", 3) * 60) then
+        complete_local(squad, rec)
+      end
+    elseif phase == "go_exit" then
+      if not rec._exit_deadline then
+        rec._exit_deadline = tg + setting("exit_timeout_sec", 180) * 1000
+      end
+      local hidden = false
+      if commander and db.actor then
+        hidden = commander:position():distance_to(db.actor:position()) > setting("exit_hide_dist", 60) and
+          not db.actor:see(commander)
+      end
+      -- у перехода - уходит, даже если игрок его видит (решение 2026-11-15): иначе стоял бы у перехода до таймаута
+      local near_exit = at_exit(rec, commander)
+      if hidden or near_exit or tg >= rec._exit_deadline then
+        log("errand: the squad %s leaves the level: %s", tostring(squad_id),
+          hidden and "out of sight" or near_exit and "at the level changer" or "timeout")
+        depart(squad, rec)
+      end
+    end
+  elseif check_due(rec, time_global()) and base_lost(rec) then
+    -- transit / wait_at_base: базу захватили, пока отряд идёт к ней или ждёт на ней (вещи уже проданы) - поручение
+    -- отменяется (решение 2026-11-14), отряд дальше - обычный напарник
+    news(rec, "st_gwd_ce_news_base_lost_wait", common.base_title(rec.base_id))
+    finish(squad_id, "the base is lost")
+    return
+  elseif phase == "transit" then
+    if common.elapsed(rec.phase_since, rec.transit_sec or 0) then
+      if actor_near(rec) then
+        news(rec, "st_gwd_ce_news_return")
+        finish(squad_id, "done")
+      else
+        local base, lvl = base_texts(rec)
+        news(rec, "st_gwd_ce_news_wait", base, lvl)
+        set_phase(rec, "wait_at_base")
+      end
+    end
+  elseif phase == "wait_at_base" then
+    if actor_near(rec) then
+      news(rec, "st_gwd_ce_news_return")
+      finish(squad_id, "done")
+      return
+    end
+  end
+  if errands[squad_id] then
+    update_spot(squad_id, rec)
+  end
+end
+
+-- Отложенные флаги: НПС вышел в онлайн - вернуть
+local function process_pending()
+  for id, p in pairs(pending) do
+    local se = alife_object(id)
+    if not se or se:name() ~= p.name or not (se.alive and se:alive()) then
+      pending[id] = nil
+    else
+      local st = db.storage[id]
+      local npc = st and st.object
+      if npc and npc:alive() and not (p.squad_id and errands[p.squad_id]) then
+        restore_npc(npc, p)
+        if st.active_section == ACTIVE_SECTION then
+          switch_section(npc, BASE_SECTION)
+        end
+        pending[id] = nil
+      end
+    end
+  end
+end
+
+-- Истёкшие перерывы - из таблицы (иначе она растёт на каждый отряд, которого когда-либо просили, и id отряда,
+-- доставшийся новому отряду, получал бы чужой перерыв)
+local function prune_cooldowns()
+  for squad_id, c in pairs(cooldowns) do
+    for kind in pairs(c) do
+      if not on_cooldown(squad_id, kind) then
+        c[kind] = nil
+      end
+    end
+    if next(c) == nil then
+      cooldowns[squad_id] = nil
+    end
+  end
+end
+
+-- Апдейт актора: раз в poll_ms
+function update()
+  if not ready then
+    ready = true
+  end
+  local tg = time_global()
+  if tg < next_poll then
+    return
+  end
+  next_poll = tg + setting("poll_ms", 1000)
+  for squad_id, rec in pairs(errands) do
+    step(squad_id, rec)
+  end
+  process_pending()
+  if tg >= next_prune then
+    next_prune = tg + 30000
+    loot.prune()
+    prune_cooldowns()
+  end
+end
+
+-- Игрок уходит с уровня (сервер-актор уже на новом уровне, объекты старого ещё онлайн)
+function on_level_changing()
+  local moved = {}
+  local sim = alife()
+  local se_actor = sim:actor()
+  local gvid = se_actor.m_game_vertex_id
+  local vert = game_graph():vertex(gvid)
+  -- перенос отряда к игроку - как axr_companions.on_level_changing (повторный перенос в ту же точку безвреден:
+  -- объект уже офлайн, вершина та же)
+  local function go_with_actor(squad, why)
+    moved[squad.id] = true
+    log("errand: the squad %s goes with the actor (%s)", tostring(squad.id), why)
+    TeleportSquad(squad, vert:level_point(), vert:level_vertex_id(), gvid)
+  end
+  for squad_id, rec in pairs(errands) do
+    local squad = alife_object(squad_id)
+    if squad and IsSquad(squad) and squad.online and axr_companions.companion_squads[squad_id] ~= nil then
+      if rec.phase == "go_local" or rec.phase == "trading" then
+        sell_on_leave(squad, rec)
+      elseif rec.phase == "go_exit" then
+        -- продавать нечего - поручение кончается здесь же и снимает флаги онлайн; к игроку отряд переносит база: её
+        -- обработчик вызывается после нашего (gwd_companion_extended_main подписан с приоритетом выше), своего переноса
+        -- здесь нет - иначе он был бы двойным
+        depart(squad, rec)
+      end
+    end
+  end
+  -- поручение кончилось в офлайне, у командира ещё npcx_beh_wait (база такой отряд не переносит): перенести отряд к
+  -- игроку. Только по записи нынешнего командира: база смотрит «ждать» только у него, а запись прежнего командира
+  -- (сменился в офлайне) не повод таскать отряд, который база и так перенесёт или который игрок оставил ждать
+  for id, p in pairs(pending) do
+    local sid = p.squad_id
+    local squad = sid and not moved[sid] and not errands[sid] and alife_object(sid)
+    if p.unwait and squad and IsSquad(squad) and squad:commander_id() == id and
+      axr_companions.companion_squads[sid] ~= nil then
+      go_with_actor(squad, "its errand ended offline")
+    end
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Приказы напарникам
+----------------------------------------------------------------------------------------------------------------------
+-- Как часто писать игроку «отряд занят продажей» (мс реального времени на отряд): приказ всем идёт по каждому бойцу
+local BUSY_NEWS_MS = 5000
+
+-- Боец npc (game_object) - в отряде, у которого идёт поручение: приказ ему не передаётся. Сообщение в чат - не чаще
+-- раза в BUSY_NEWS_MS на отряд
+function order_blocked(npc)
+  local squad = npc and get_object_squad(npc)
+  local rec = squad and errands[squad.id]
+  if not rec then
+    return false
+  end
+  local tg = time_global()
+  if not rec._busy_news_at or tg < rec._busy_news_at or tg - rec._busy_news_at >= BUSY_NEWS_MS then
+    rec._busy_news_at = tg
+    news(rec, "st_gwd_ce_news_busy")
+  end
+  return true
+end
+
+-- around-хук на приказы базы (axr_companions.set_companion_to_wait_state / set_companion_to_follow_state,
+-- axr_fight_from_cover.set_fight_from_point): первый аргумент - боец. Боец в поручении - вызов отменяется. Свой
+-- set_companion_squad_move_mode в start идёт до записи поручения и проходит
+function order_hook(next, npc, ...)
+  if order_blocked(npc) then
+    return
+  end
+  return next(npc, ...)
+end
+
+-- around-хук на приказы базы отряду, где боец - второй аргумент (axr_companions.set_companion_squad_loot_mode /
+-- set_companion_squad_gather_mode: mode, npc, squad): отряд в поручении - вызов отменяется
+function squad_order_hook(next, mode, npc, ...)
+  if order_blocked(npc) then
+    return
+  end
+  return next(mode, npc, ...)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Сейв
+----------------------------------------------------------------------------------------------------------------------
+-- Копия записи без полей памяти ("_" в начале)
+local function saved_copy(rec)
+  local out = {}
+  for k, v in pairs(rec) do
+    if type(k) ~= "string" or string.sub(k, 1, 1) ~= "_" then
+      out[k] = v
+    end
+  end
+  return out
+end
+
+function save(m_data)
+  m_data.errands = {}
+  for id, rec in pairs(errands) do
+    m_data.errands[id] = saved_copy(rec)
+  end
+  m_data.cooldowns = cooldowns
+  m_data.pending = pending
+end
+
+function load(m_data)
+  errands, cooldowns, pending = {}, {}, {}
+  if type(m_data) == "table" then
+    for id, rec in pairs(m_data.errands or {}) do
+      if type(rec) == "table" and rec.phase and type(rec.phase_since) == "table" then
+        rec.squad_id = id
+        rec.members = rec.members or {}
+        errands[id] = rec
+      end
+    end
+    for id, c in pairs(m_data.cooldowns or {}) do
+      if type(c) == "table" then
+        cooldowns[id] = c
+      end
+    end
+    for id, p in pairs(m_data.pending or {}) do
+      if type(p) == "table" and p.name then
+        pending[id] = p
+      end
+    end
+  end
+  ready = true
+end
+
+-- Пропущенные объекты (их аддон выключен): записи по их id больше не наши
+function skipped(ids)
+  for id in pairs(ids) do
+    errands[id] = nil
+    cooldowns[id] = nil
+    pending[id] = nil
+  end
+end
+
+-- Новая игра / новое Lua-состояние до load_state
+function reset()
+  errands, cooldowns, pending = {}, {}, {}
+  ready = false
+  next_poll, next_prune = 0, 0
+end

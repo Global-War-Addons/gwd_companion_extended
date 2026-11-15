@@ -1,0 +1,241 @@
+Русский: [README.md](README.md)
+
+# gwd_companion_extended — "Extended companions"
+
+A GlobalWar addon: extended companions — selling the loot and other improvements of the companions. For now the addon
+has the loot sale: a hired companion who searched the bodies and picked up loot runs, when the player asks, to a trader
+of his (or an allied) faction and sells what he found. The money is shared between the fighters of the squad and the
+player. Plan and decisions of the developer — `plans/addon_companion_extended/plan.md` (folder `plans` of the workspace).
+
+Until 2026-11-14 the addon was called `gwd_companion_trade` ("Companion trade"); the ids of its dialogs, strings and
+options began with `gwd_ct_` then, now with `gwd_ce_`.
+
+No file of the base is replaced and no Lua of the base is changed: the logic section is a DLTX patch of
+`scripts\beh_companion.ltx`, the dialogs are an own XML and a patch of the info portion `global_dialogs`, the rest are
+`addons.*` registrations (options, scheme) and events of the bus.
+
+## Selling the loot: how to play
+
+1. Hire a companion and let him loot bodies and/or pick up items (the command menu of the companion).
+2. The loot is counted for each fighter of the squad separately: everything that came into his inventory after he was
+   hired — looting bodies, picking up items (whoever does it: the Lua of the base, the native evaluators of the plugin
+   gw_npc or the engine). Not counted: items in the first 10 seconds after the fighter comes online (his inventory at
+   spawn) and items the player gives in the exchange or trade window. When enough has piled up, ask any fighter of the
+   squad: "Can you go and sell the stuff you found?". All your companions have the dialog — hired and bought squads
+   (except quest companions), and with nothing counted it answers "nothing to sell".
+3. Answers:
+   - nothing to sell / too little (the loot of the whole squad the trader would buy is 4 items or fewer) — he won't go;
+   - wounded (health of a fighter below 50%), a fight is on, an emission is on or closer than 30 game minutes — not now;
+   - refused recently (60 game minutes) or has just come back from an errand (30 minutes) — not now;
+   - a trader in this area — "What's my cut?" → "As agreed - 30%" → he goes;
+   - no trader here, one in the next area — he goes if the way is clear; with enemies on the way he refuses (or agrees by
+     a roll), and you can talk him into it by raising his cut to 45% (one try per talk, at most 60%). With many enemies
+     he can't be talked into it;
+   - no base of the own or an allied faction in the next areas either — he won't go.
+4. The errand is given to the whole squad. The leader runs to the trader and stands facing him for 3 game minutes, the
+   fighters nearby. Every fighter, the leader by the same rules, sells:
+   - all the firearms, suits and helmets from his backpack (even if picking one up was not counted);
+   - medicine only above a reserve: of every section (medkits, bandages, antirad…) the fighter keeps 6 for himself
+     (`medicine_keep`) and sells the rest; medicine is the base category `medical`;
+   - the rest of what he found — ammo, food, small things — by the count.
+
+   The things the player gave the fighter in the exchange are sold like any other. Not sold: the gear of the fighter —
+   the weapon in his hands and everything in the slots (pistol and main gun, knife, grenades, binoculars, the suit and
+   helmet he wears; a gun he picked up and equipped is "his" too), items marked "Don't sell" (a line of the context menu
+   of the inventory), a knife and grenades from the backpack unless counted, quest items. An item of the sold set the
+   trader does not take for wear (condition below his threshold, usually 30%) is thrown away by the fighter — it is gone,
+   the message does not mention it (the log says `discarded`); an item that is not in the buy list of the trader stays
+   with the fighter. A started portion item (some stimulants, vodka, rations, repair kits) is not wear: the trader does
+   not take it, but the fighter does not throw it away, it stays with him (the log says `portions`); of the medicine the
+   fullest items are sold, started ones stay in the reserve. The sold items are gone.
+5. Money: every fighter gets 30% of what he sold (into his wallet — it stays on his body), the player the rest, at once.
+   The leader sends one PDA message: how many items, for how much and how much the player got; if something was not
+   sold because of a mark or the fighters kept medicine, it adds "I didn't sell what you marked "Don't sell": N" and
+   "We kept some medicine for ourselves: N". Then the squad catches up
+   with the player (during the errand it is not teleported after the player).
+   A squad of an allied faction (an ally of yours, not your faction itself) sells with the markup
+   `allied_sell_markup` (10%): the price of every item ×1.10; the message adds "Allies get a better deal - a 10%
+   markup: +N RU.", the log says `is allied`.
+6. The next area: the squad runs to the exit of the level; once out of sight (farther than 60 m), at the level changer
+   (closer than 20 m — `exit_reach_dist`, even if the player sees it: the leader stops at the changer so the engine does
+   not take him to the other level alone) or after 3 minutes, the
+   sale and the message happen at once, the squad is moved to the base of the next area and is "on the way" for the game
+   time a walk would take (at least 20 minutes). Then it returns to the player; if the player is more than one area away
+   from the base, it waits there (a mark on the PDA map) and goes to the player by itself when he is near.
+7. If the player leaves the area while the squad is at the trader, the sale happens at that moment and the squad waits
+   at the base.
+8. "So, did you sell it?" — with a companion on an errand: "Drop it, come with me" cancels the errand, the items stay
+   with the fighters.
+9. "Let's swap some stuff." — with the same companions who can sell (not on an errand): an exchange window opens where
+   items move both ways, including the companion's own things from his backpack. His gear (the weapon in hands and in
+   the slots, the suit and helmet he wears) is not given away: he fights with it, and a fighter stripped in the middle of
+   a fight is useless; give him a better gun — he takes it into the slot himself, and the old one goes to the backpack.
+   The usual "Exchange" of the base works as before (the companion shows only what the player gave him). Quest and
+   non-tradable items of the companion (`quest_item`, `gw_task_item`, `can_trade = false`) are not shown. The companion
+   later sells what was moved by the common rules. A found item you take from the companion (here or in the base
+   "Exchange") leaves his ledger of found items (one item; a pack of ammo is one item too), so he does not sell an item
+   of his own of the same section in its place.
+   With the engine of the companion equipment the window shows his gear in the slots and lets you change it — see
+   "Companion equipment" below.
+10. The mark "Don't sell": the companion does not sell such an item and may use it; marked medicine is not part of the
+    surplus. It is set and cleared by the line "Don't sell" / "Allow selling" of the item context menu (right click;
+    `gwd_companion_extended_menu.script`, the base API `addons.register_item_menu`). The line is there only in the exchange
+    window with a companion (window mode 4 — the base "Exchange" and "Let's swap some stuff"), on the items of both
+    sides: on the companion's items — so that he does not sell them, on your own — to mark an item before giving it (the
+    mark stays with the item and moves with it). In your own inventory, at a trader, a body or a box there is no such
+    line; with the option "Companion sells the loot" off neither. The item menu works only on an engine with the change
+    P45 (xrGame has to be rebuilt); on an older build there is no line, the rest of the addon works. The storage is
+    `gwd_companion_extended_common.is_kept(id)`, `set_kept(id, flag)`, `toggle_kept(id)`; the marks are in the save and are
+    dropped when the item is removed. When the squad goes offline (a level change together with the player, far from
+    the player) the base packs the inventories of the fighters and creates the items anew when it comes online: the
+    marks move to the items of the same sections of the same fighter.
+
+There is no real risk on the way: refusing because of enemies is only a convention of the dialog. A companion waiting at
+a base is not removed by the population limits of the base (companions are not on the board of the smart).
+
+A trader in the next area is any base of an allied (or the own) faction on the nearest level (the owner is known); the
+trader squad there is not checked: the companion "came, sold, came back", the sale is computed before he goes offline,
+by the trade file of the faction of the owner. Offline the trader may be missing: the entry of a packed trader
+(1 fighter) dies first in the offline combat, and a new one appears only when the level is online again. In the own area
+a live trader squad is needed — the commander walks up to him. Of several
+bases of the level (in the own area too) the companion picks the safest — with the lower threat of the way; threats
+differing by at most `threat_tie` (0.05) are equal — then the nearer by the length of the way. The threat is evaluated
+for at most `max_route_candidates` (6) nearest bases. The way is a polyline over the levels, on every level in its own meters: the companion →
+the level changer to the next level → … → the changer back on the level of the base → the base (changers are the
+`level_changer` objects, the server is scanned once per session). Enemies on the way are the squads of the levels of the
+way and the packed garrisons of their smarts, hostile to the faction of the player at the moment of the talk (mutants —
+with `count_mutants` and the mutant spawn on), closer than `corridor_m` (150 m) to the leg of their level: behind the
+start of the leg and beyond its end (beyond the base) they are not counted, service squads (trader, mechanic…) neither.
+A fighter closer than `corridor_core_m` (75 m) counts fully, farther — with a weight falling to zero at `corridor_m`. The
+threat is the weighted number of fighters / `threat_norm` (12). No changer back on the level of the base — the enemies
+within `corridor_m` around the base are counted. The time "on the way" is the length of this way / `offline_speed`. A limitation: with several changers between two
+levels (Cordon ↔ Garbage) the exit and the entry are taken separately — the nearest to the start of the leg and to its
+target — and the way may "jump" from one changer to another.
+
+While the squad is on an errand (going to sell, trading, on the way, waiting at the base), the general orders to the
+companions "wait" / "follow me" / "go to the point" — keys, quick menu, PDA, dialog — do not affect its fighters; the
+leader writes in the PDA "We're busy with the sale - that order isn't for us." (at most once in 5 seconds); the other
+companions obey. The interception is `addons.hook` on `axr_companions.set_companion_to_wait_state` /
+`set_companion_to_follow_state` and `axr_fight_from_cover.set_fight_from_point`, the Lua of the base is not changed.
+
+Likewise, during the errand the fighters of the squad do not loot bodies and do not pick up items: the flags are taken
+off at the start, a body a fighter has already chosen to loot is freed at once (`xr_corpse_detection.release_corpse_booking`
+of the base), and while the squad is online the flags are kept off (if someone else gives them back, they are taken off
+again, the log says `got looting back during the errand`). The "loot bodies" / "pick up items" toggles — key, quick
+menu, PDA — do not reach the fighters of a squad on an errand, with the same message (hooks on
+`axr_companions.switch_companion_loot_corpses` / `switch_companion_gather_items` / `set_companion_squad_loot_mode` /
+`set_companion_squad_gather_mode`). After the errand the flags are back as they were before it.
+
+The base of the errand is taken (its owner is neither the faction of the player nor an allied one, or there is no
+owner) — the errand is cancelled with a message in any phase: before the sale the items stay with the fighters; after
+the sale (the squad is on the way to the base of the next area or waiting there) the squad leaves it and goes on as a
+usual companion. Checked every `trader_check_sec` (10 s). If the leader cannot reach the trader (no path), after
+`stuck_sec` (30) seconds without progress he trades from where he stands; a fight or a talk restarts the count.
+
+## Companion equipment
+
+Needs the engine with the companion equipment (`plans/addon_companion_extended/npc_equipment.md`); on an old engine the
+phrase "Let's swap some stuff." opens the exchange as before.
+
+- **The window.** "Let's swap some stuff." opens the exchange where the slots and the belt in the middle are **the
+  companion's items**: his weapons, knife, grenades, binoculars, bolt, detector, PDA, armor, helmet, backpack, artefacts
+  and armor plates on the belt. On the left — his backpack (without what he wears), on the right — the player's. Drag an
+  item into a slot / onto the belt of the companion from any backpack; what the slot held goes to his backpack. To take
+  off — double click (to his backpack) or drag to the right (to the player). The companion refuses what he cannot carry.
+- **Who.** The fighters of the companion squads, except task companions and hostages (as the dialogs of the addon). The
+  addon gives them the engine flag `set_equipment_editable` when they come online (before the engine places their
+  items, so the armor and the belt survive a save) and before the window; a dismissed companion loses the flag (the belt
+  goes to the backpack).
+- **Armor and helmet** protect the companion as they protect the player (the engine). The model of the companion
+  becomes the model of the armor (the key `npc_visual` of the armor section); without the armor — his own model (the
+  addon keeps it in its save). The model survives a save and going offline; if the base puts its own model on the NPC
+  when he comes online (`xr_motivator`: `m_data.visual`, `set_visual` of the section), the addon puts the armor model
+  back a second later.
+- **The belt.** As many cells as the armor gives (`artefact_count`). Artefacts and armor plates protect the companion as
+  they protect the player: each item of the belt takes its protection of the hit type off the hit power
+  (`hit_absorbation_sect` of its section). Order: handlers of other addons -> the belt: `P = max(P - sum, 0.0001)` -> the
+  companion resistance of the base `P * (1 - resist)` -> the engine (rank immunity, model armor, armor). The power does
+  not drop to 0: the engine would cancel the hit and the companion would not know he is shot at. A bullet wears a random
+  plate of the belt (`[gwd_ce_plate_wear]` in `settings.ltx`, as for the player); a plate at zero breaks and the
+  companion writes it in the PDA. Other properties of artefacts (healing, radiation, weight, stamina) do not act on the
+  companion: an NPC has no radiation and stamina, and the pluses without the minuses would break the balance.
+- **Weapons.** The companion fights with the weapons of the slots 2 and 3 — what the player gave him — and does not
+  swap them for a "better" one of the backpack; he takes a weapon of the backpack only when nothing in the slots can
+  shoot (no ammo): into a free slot, or, both slots taken by guns without ammo, **for the fight** he puts a loaded gun
+  in place of an empty one, the given gun goes to the backpack and is remembered. It comes back to its slot as soon as
+  it has ammo (given, picked up) or the fight is over (30 seconds without an enemy). While it is out it is not sold. The
+  swap survives a save (the addon keeps it by the ids of the items). If you move the weapons in the window yourself, the
+  swap is dropped. For a given gun without ammo the companion writes once in the PDA "No ammo for "...". I will fight
+  with something else for now." (the engine — `ai_stalker_fire.cpp`, `object_actions.cpp`).
+- **Move rules** (`actor_menu_partner_equipment_before_move`): nothing untradable is taken from the companion
+  (`can_trade = false`, `quest_item`, `gw_task_item`), task items are not given to him.
+- **The sale** does not touch the equipment: the slots, the hands and the belt are not sold; items given to his
+  backpack follow the old rules. The loot count and the "Do not sell" marks work in this window too.
+- **Offline.** Companion squads no longer pack their inventory when they go offline (a change of the base,
+  `sim_squad_scripted:pack_offline_inventory`): the items of the fighters stay the same — ids, condition, slots, belt.
+
+## Capturing bases: the "Attack" order
+
+The companion command menu (middle mouse button) gets a column "Capture bases" on the right: one button
+"Attack "<base>"" per enemy base of the current area, the nearest on top, at most `capture_max_buttons` (6). An enemy
+base is one whose owner is known, is a human faction and is an enemy of the player's faction. Mutant lairs are not
+listed. The column is built by the API of the base `addons.register_companion_menu_column` (module
+`gwd_companion_extended_orders.script`).
+
+- **Who goes.** Only the companion squads of your faction. A squad of another faction, even an allied one, would
+  capture the base for its own faction, so it does not take the order (one "We're not of your faction…" message per
+  click). Without squads of your faction there is no column.
+- **Assault.** The squads stay companions and go to the base the same way as with "move to point": the point is the
+  centre of the smart. During the assault the combat mode is "fire at will". After it the previous mode is back,
+  unless the player switched it himself. The commander says "Got it, moving on "…"!".
+- **Capture.** The simulation (the plugin `gw_eoc`) counts the base: while at least one squad of the owner stays at the
+  smart, the base is his. The companions kill the garrison. When the base has no owner any more, the assault is over
+  and **all squads come back to the player**: no companion stays at the base. The base is held by a **guide** of your
+  faction — the service squad `<faction>_sim_squad_explorer`. It appears at the base at once, like the service squads
+  of the game, through `addons.squads.spawn_service` of the base. The simulation counts it, and the base goes to your
+  faction. The guide does not leave the base and survives saves and the player leaving the area (garrison packing).
+  If a guide of your faction is there already, there is no second one. If the base is yours by then, the guide appears
+  only when there is none. If the base is an ally's or neutral, the squads just come back. The commander says:
+  ""<base>" is ours, our guide is at the base now". If the guide cannot be made (no section or no free ids), the base
+  stays ownerless: "nobody to hold it".
+- **Cancel.** The order "wait", "follow me" or "move to point" (menu, keys, PDA, dialog) takes the squad off the
+  assault. The assault also ends by itself: on a level change, when the squad dies, and when the squad stays offline
+  longer than `offline_grace_sec` (10 s; the player went too far away). In the last case the commander reports it.
+- A squad on a sale errand does not take the order ("We're busy with the sale"). Task squads and hostages do not go.
+
+## Settings
+
+- Tab "Extended companions": "Companion sells the loot" (off — no dialog, errands already given are finished), "Mark of a
+  waiting companion".
+- `gamedata\configs\gwd_companion_extended\settings.ltx`, section `[gwd_ce_settings]`: the cut of the NPC (`npc_share`,
+  0.30), haggling (`haggle_bonus` 0.15, `haggle_max_share` 0.60), thresholds of the dialog, threat of the way, time of
+  the trade, speed "on the way", price mode and multiplier (`price_mode`, `price_mult`), the markup of an allied squad (`allied_sell_markup`, 0.1), the "Attack"
+  order (`capture_max_buttons`, `offline_grace_sec`). Every line is commented. Another
+  addon changes them with a DLTX patch: `![gwd_ce_settings]` + `npc_share = 0.4`.
+
+## Price
+
+A Lua copy of the engine formula `CTrade::GetItemPrice` (`xray-16\src\xrGame\trade2.cpp`): the price of the item with its
+attachments and upgrades, the condition, the attitude of the trader to the player, the buy profile of the trader, the
+discounts of the "Heavy pockets" achievement. Computed in float32, as the engine does. A trader in the next area has no
+object: the trade file is the one of his faction, the attitude — the attitude of the faction to the player (personal
+attitude, rank and reputation are not counted).
+
+## Compatibility and removal
+
+- Works with old saves (the dialog goes through `global_dialogs`).
+- Other addons that switch the logic of the companion cancel the errand (the squad returns to its usual behaviour).
+- Before removing the addon, wait until the companions are back from errands. If the addon is removed while a companion
+  waits at a base, he keeps the ban of teleporting after the player (`companion_cannot_teleport`) and the "wait" mode:
+  dismiss and hire him again (dismissal clears the ban; "Follow me" clears only the "wait" mode). The behaviour of a companion saved in the errand section after the
+  removal is checked in game (checklist 12.78 of `plans/addons_api_support/18-ingame-verification.md`).
+
+Logs — `utils.debug` with the prefix `[addon:gwd_companion_extended]` (seen with `-logs` or `-dbgdev`): `loot: <NPC> found <section> (N item(s)
+counted)` — a counted find; `dialog: hidden for <NPC>: <reason>` — why there is no dialog; `dialog: ledger of <NPC>: …`
+and `dialog: answer for <NPC>: <answer>` — the count of every fighter and the answer when asked. The search of a trader
+in the next area and the threat of the way (once per question): `route: base <id> (<base>), level <level>: <fits (live; not checked — not the level of the player) / why
+not>` — every base of the found level (in the own area, refused for the trader — what is on the smart: live squads,
+packed entries with roles, the trader slot); `route: <local|remote> candidate base <id> (<base>): threat …, way N m` — every
+candidate; `route: <local|remote> trader chosen: base …` — the choice; `route: leg on level
+<level>: (x, z) -> (x, z), N m` — the legs of the way; `route: + <squad or packed garrison of a smart> (<faction>) xN,
+level, d, t, weight` — every counted enemy; `route: threat to <id> (<base>) = …, actor faction …, way N m` — the total.

@@ -1,0 +1,569 @@
+-- gwd_companion_extended_dialogs - диалоги аддона: предусловия, действия и тексты фраз.
+--
+-- Диалоги (configs\gameplay\gwd_companion_extended_dialogs.xml) дописаны в инфопоршень global_dialogs: доступны с любым
+-- собеседником, видимость решают предусловия ниже. Работает и в старых сейвах (список диалогов инфопоршня читается при
+-- каждом разговоре).
+--   gwd_ce_sell_loot     - «Сможешь сходить и продать найденные вещи?» (дерево раздела 3.2 плана);
+--   gwd_ce_errand_status - напарник в поручении рядом с игроком: «Ну как, продал?», отмена «Бросай, пошли со мной».
+--
+-- Решение (согласие, отказ, броски согласия и уговоров) считается один раз - в действии первой фразы (on_ask) - и
+-- лежит в черновике «этого разговора»: фразы ниже только читают его. Повторный вопрос тому же НПС в течение
+-- DRAFT_TTL берёт тот же черновик - кубик не перекидывается. Фразы с подстановками (база, локация, процент, враг) -
+-- <script_text> (движок зовёт функцию с (собеседник, id диалога, id фразы) и показывает её результат).
+--
+-- Проверки по порядку (первая сработавшая - ответ):
+--   nothing   у отряда нет найденного (учёт пуст или всё в снаряжении / вещи игрока / слишком поломано);
+--   wounded   боец отряда ранен (здоровье ниже hp_min или в состоянии раненого);
+--   combat    у бойца отряда есть живой враг;
+--   surge     выброс или пси-шторм идёт, или выброс ближе surge_warn_game_min игровых минут;
+--   cooldown  недавно отказался (refuse_cooldown_game_min);
+--   tired     только что вернулся с поручения (errand_cooldown_game_min, В12);
+--   few       найденного, которое торговец купит, не больше min_items (по всему отряду - решение 2026-11-14; торговца
+--             нет нигде - всё найденное);
+--   local     торговец на этой локации;
+--   remote    база на соседней - наша или союзная, торговец не проверяется (угроза пути решает ответ: agree / risky /
+--             refuse / refuse_high);
+--   no_trader здесь нет живого торговца наших, а на соседних (max_level_rings переходов) - наших баз.
+
+local common = gwd_companion_extended_common
+local errand = gwd_companion_extended_errand
+local loot = gwd_companion_extended_loot
+local price = gwd_companion_extended_price
+local route = gwd_companion_extended_route
+local log = common.log
+local setting = common.setting
+
+-- Сколько (мс реального времени) живёт черновик разговора
+DRAFT_TTL = 60000
+
+-- Черновик: {npc_id, squad_id, at, reason, cand, share, decision, p_haggle, new_share, haggle_ok, top, threat}
+local draft = nil
+
+----------------------------------------------------------------------------------------------------------------------
+-- Проверки
+----------------------------------------------------------------------------------------------------------------------
+local function npc_of(a, b)
+  return dialogs.who_is_npc(a, b)
+end
+
+-- Боец ранен
+function squad_wounded(squad)
+  local hp_min = setting("hp_min", 0.5)
+  for _, m in ipairs(common.online_members(squad)) do
+    if m.npc.health < hp_min or xr_wounded.is_wounded(m.npc) then
+      return true
+    end
+  end
+  return false
+end
+
+-- У бойца есть живой враг
+function squad_in_combat(squad)
+  for _, m in ipairs(common.online_members(squad)) do
+    local be = m.npc:best_enemy()
+    if be and be:alive() then
+      return true
+    end
+  end
+  return false
+end
+
+-- Выброс / пси-шторм идёт или выброс скоро (по таймеру surge_manager: _delta от last_surge_time; выбросы выключены в
+-- настройках - «скоро» не бывает)
+function surge_near()
+  if xr_conditions.surge_started() then
+    return true
+  end
+  if not (surge_manager.is_loaded() and axr_main.config:r_value("mm_options", "enable_weather_blowout", 1, true)) then
+    return false
+  end
+  local mgr = surge_manager.get_surge_manager()
+  if not (mgr and type(mgr._delta) == "number" and mgr.last_surge_time) then
+    return false
+  end
+  local left = mgr._delta - game.get_game_time():diffSec(mgr.last_surge_time)
+  return left >= 0 and left < setting("surge_warn_game_min", 30) * 60
+end
+
+-- Онлайн-объект торговца кандидата (командир отряда торговца) или nil
+local function cand_trader(cand)
+  return errand.trader_object({trader_squad_id = cand.trader_squad_id})
+end
+
+-- Сколько найденного отряда торговец кандидата купит (цена > 0)
+function count_priced(squad, cand)
+  local ctx = price.trader_ctx(cand_trader(cand), cand.faction)
+  if not ctx then
+    return 0
+  end
+  local n = 0
+  for _, m in ipairs(common.online_members(squad)) do
+    for _, pick in ipairs(loot.pick_sellable(m.npc, ctx.cond_factor)) do
+      if price.price(ctx, pick.section, pick.item:cost(), pick.item:condition()) > 0 then
+        n = n + 1
+      end
+    end
+  end
+  return n
+end
+
+-- Собрать черновик разговора с НПС npc
+function compute(npc)
+  local squad = common.companion_squad_of(npc)
+  local d = {npc_id = npc:id(), squad_id = squad and squad.id, at = time_global(), share = common.npc_share()}
+  if not squad then
+    d.reason = "nothing"
+    return d
+  end
+  local min_items = setting("min_items", 4)
+  local found = loot.count_squad(squad)
+  if found == 0 then
+    d.reason = "nothing"
+  elseif squad_wounded(squad) then
+    d.reason = "wounded"
+  elseif squad_in_combat(squad) then
+    d.reason = "combat"
+  elseif surge_near() then
+    d.reason = "surge"
+  elseif errand.on_cooldown(squad.id, "refuse") then
+    d.reason = "cooldown"
+  elseif errand.on_cooldown(squad.id, "errand") then
+    d.reason = "tired"
+  else
+    local se_npc = alife_object(npc:id())
+    local cand = route.local_trader(se_npc)
+    if cand then
+      d.cand = cand
+      d.reason = count_priced(squad, cand) <= min_items and "few" or "local"
+    else
+      cand = route.remote_trader(se_npc)
+      if not cand then
+        d.reason = found <= min_items and "few" or "no_trader"
+      elseif count_priced(squad, cand) <= min_items then
+        d.reason = "few"
+      else
+        d.cand = cand
+        d.reason = "remote"
+        d.threat, d.top = route.threat(se_npc, cand.base_id)
+        d.decision, d.p_haggle, d.new_share, d.haggle_ok = route.decide(d.threat, d.share, math.random(),
+          math.random())
+      end
+    end
+  end
+  log("dialog: %s asked: %s (found %s, base %s, decision %s, haggle %s)", npc:name(), d.reason, tostring(found),
+    tostring(d.cand and d.cand.base_id), tostring(d.decision), tostring(d.p_haggle))
+  return d
+end
+
+-- Черновик разговора с НПС npc_id (nil - с любым) или nil. strict - для действия фразы 0 (on_ask): только моложе
+-- DRAFT_TTL (повторный вопрос в течение DRAFT_TTL не перекидывает кубик). Остальные фразы читают черновик без срока:
+-- on_ask этого разговора его только что собрал или взял свежий, а срок посреди разговора (игрок думает над репликой
+-- дольше DRAFT_TTL) оставил бы НПС без ответа - движок падает «No available phrase to say» (R_ASSERT2 в
+-- CPhraseDialog::SayPhrase). tg < at - time_global начался заново (загрузка), черновик чужой
+local function current(npc_id, strict)
+  if not draft then
+    return nil
+  end
+  local tg = time_global()
+  if (npc_id and draft.npc_id ~= npc_id) or tg < draft.at then
+    return nil
+  end
+  if strict and tg - draft.at > DRAFT_TTL then
+    return nil
+  end
+  return draft
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Видимость диалогов
+----------------------------------------------------------------------------------------------------------------------
+-- Почему диалог скрыт - в лог не чаще раза в HIDDEN_LOG_MS на НПС и причину (предусловия зовутся при каждой постройке списка)
+HIDDEN_LOG_MS = 5000
+local hidden_logged = {}
+
+local function hidden(npc, why)
+  local key = tostring(npc and npc:id()) .. why
+  local tg = time_global()
+  local last = hidden_logged[key]
+  if not last or tg < last or tg - last >= HIDDEN_LOG_MS then
+    hidden_logged[key] = tg
+    log("dialog: hidden for %s: %s", tostring(npc and npc:name()), why)
+  end
+  return false
+end
+
+-- «Сможешь продать найденное?»: аддон включён, напарник игрока, отряд не в поручении. Виден и при пустом учёте (ответ
+-- «нечего продавать» / «по мелочи»). Не виден квестовым напарникам: у них npcx_beh_cannot_dismiss (как у
+-- dialogs_axr_companion.can_dismiss_companion), и заложнику. Список axr_companions.non_task_companions здесь не годится:
+-- купленные отряды (dialogs_buy_squads) попадают в напарники, пока их бойцы ещё офлайн, - addSquadToActorCompanion
+-- пропускает бойцов без онлайн-объекта, и в список они не попадают никогда (логику напарника они получают позже, в
+-- xr_motivator.net_spawn)
+function can_ask(a, b)
+  local npc = npc_of(a, b)
+  if not common.enabled() then
+    return hidden(npc, "the option is off")
+  end
+  if not (npc and npc:has_info("npcx_is_companion")) then
+    return false
+  end
+  local squad = common.companion_squad_of(npc)
+  if not squad then
+    return hidden(npc, "the squad is not in axr_companions.companion_squads")
+  end
+  if errand.get(squad.id) then
+    return hidden(npc, "the squad is on an errand (gwd_ce_errand_status instead)")
+  end
+  if npc:has_info("npcx_beh_cannot_dismiss") then
+    return hidden(npc, "a task companion (npcx_beh_cannot_dismiss)")
+  end
+  if xrs_kill_wounded.hostage_list[squad:commander_id()] then
+    return hidden(npc, "a hostage")
+  end
+  return true
+end
+
+-- Напарник в поручении (онлайн-фаза: игрок догнал его)
+function in_errand(a, b)
+  local npc = npc_of(a, b)
+  local rec = npc and errand.of_npc(npc)
+  return rec ~= nil and errand.ONLINE_PHASES[rec.phase] == true
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Дерево «Продай найденное»
+----------------------------------------------------------------------------------------------------------------------
+-- Действие фразы 0: решение - один раз на разговор. Черновик прошлого разговора снимается до compute: ошибку Lua в
+-- действии фразы движок глушит (CDialogScriptHelper::Action, catch), и тогда ответ НПС - запасная фраза (r_unknown),
+-- а не решение прошлого разговора
+function on_ask(a, b)
+  local npc = npc_of(a, b)
+  if not current(npc:id(), true) then
+    draft = nil
+    draft = compute(npc)
+  end
+  -- диагностика: учёт каждого бойца отряда
+  local squad = common.companion_squad_of(npc)
+  for _, m in ipairs(common.online_members(squad)) do
+    local parts = {}
+    for sec, n in pairs(loot.items_of(m.id)) do
+      parts[#parts + 1] = sec .. " x" .. n
+    end
+    table.sort(parts)
+    local picks, worn, kept = loot.pick_sellable(m.npc, nil)
+    local kept_parts = {}
+    for _, k in ipairs(kept) do
+      kept_parts[#kept_parts + 1] = k.section .. " (" .. k.why .. ")"
+    end
+    local free = 0
+    for _, p in ipairs(picks) do
+      if p.free then
+        free = free + 1
+      end
+    end
+    log("dialog: ledger of %s: %s item(s) counted, %s sellable now (%s weapon(s) / armour from the backpack), %s too "
+      .. "worn%s; kept gear: %s", m.npc:name(), tostring(loot.total_of(m.id)), tostring(#picks), tostring(free),
+      tostring(#worn), #parts > 0 and (": " .. table.concat(parts, ", ")) or "", table.concat(kept_parts, ", "))
+  end
+  log("dialog: answer for %s: %s", npc:name(), tostring(draft and draft.reason))
+end
+
+-- Предусловия ответов: причина черновика
+local function reason_is(a, b, ...)
+  local d = current(npc_of(a, b):id())
+  if not d then
+    return false
+  end
+  for i = 1, select("#", ...) do
+    if d.reason == select(i, ...) then
+      return true
+    end
+  end
+  return false
+end
+
+function r_nothing(a, b) return reason_is(a, b, "nothing") end
+function r_few(a, b) return reason_is(a, b, "few") end
+function r_wounded(a, b) return reason_is(a, b, "wounded") end
+function r_combat(a, b) return reason_is(a, b, "combat") end
+function r_surge(a, b) return reason_is(a, b, "surge") end
+function r_cooldown(a, b) return reason_is(a, b, "cooldown") end
+function r_tired(a, b) return reason_is(a, b, "tired") end
+function r_local(a, b) return reason_is(a, b, "local") end
+function r_far(a, b) return reason_is(a, b, "remote", "no_trader") end
+function r_no_trader(a, b) return reason_is(a, b, "no_trader") end
+function r_remote(a, b) return reason_is(a, b, "remote") end
+
+-- Запасные ответы НПС. Ответ НПС - первая фраза из <next>, чьё предусловие выполнено; если не выполнено ни одно, движок
+-- падает «No available phrase to say» (R_ASSERT2 в CPhraseDialog::SayPhrase, и в релизе). Ошибку Lua в предусловии
+-- движок не глушит - поэтому предусловия ниже только читают таблицы, а у каждого ответа НПС есть запасная фраза
+-- «Не сейчас» (st_gwd_ce_not_now) на случай, когда черновика нет (действие фразы 0 упало) или в нём незнакомое значение
+local KNOWN_REASONS = {nothing = true, few = true, wounded = true, combat = true, surge = true, cooldown = true,
+  tired = true, ["local"] = true, remote = true, no_trader = true}
+local KNOWN_DECISIONS = {agree = true, risky = true, refuse = true, refuse_high = true}
+
+-- После фразы 0: ни одна причина не подошла
+function r_unknown(a, b)
+  local d = current(npc_of(a, b):id())
+  return not (d and KNOWN_REASONS[d.reason])
+end
+
+-- После «А на соседней?» (фраза 32): решения нет
+function d_unknown(a, b)
+  local d = current(npc_of(a, b):id())
+  return not (d and d.reason == "remote" and KNOWN_DECISIONS[d.decision])
+end
+
+-- «Как договаривались» (фраза 21) -> «Пошёл» (23), только если есть куда идти; иначе запасная фраза (24)
+function has_offer(a, b)
+  local d = current(npc_of(a, b):id())
+  return d ~= nil and d.cand ~= nil
+end
+
+function no_offer(a, b)
+  return not has_offer(a, b)
+end
+
+local function decision_is(a, b, ...)
+  local d = current(npc_of(a, b):id())
+  if not (d and d.reason == "remote") then
+    return false
+  end
+  for i = 1, select("#", ...) do
+    if d.decision == select(i, ...) then
+      return true
+    end
+  end
+  return false
+end
+
+function d_agree(a, b) return decision_is(a, b, "agree") end
+function d_risky(a, b) return decision_is(a, b, "risky") end
+function d_refuse(a, b) return decision_is(a, b, "refuse") end
+function d_refuse_high(a, b) return decision_is(a, b, "refuse_high") end
+
+-- Уговорить можно: шанс > 0 и в этом разговоре ещё не пробовали
+function can_haggle(a, b)
+  local d = current(npc_of(a, b):id())
+  return d ~= nil and d.reason == "remote" and (d.p_haggle or 0) > 0 and not d.haggled
+end
+
+function haggle_ok(a, b)
+  local d = current(npc_of(a, b):id())
+  return d ~= nil and d.haggle_ok == true
+end
+
+-- Уговоры не удались; черновика нет - тоже (иначе после фразы 50 у НПС не было бы ответа)
+function haggle_fail(a, b)
+  local d = current(npc_of(a, b):id())
+  return d == nil or d.haggle_ok ~= true
+end
+
+-- Действие «уговоры»: попытка в этом разговоре одна
+function on_haggle(a, b)
+  local d = current(npc_of(a, b):id())
+  if d then
+    d.haggled = true
+  end
+end
+
+-- Старт поручения. haggled - с поднятой долей
+local function start(a, b, kind, haggled)
+  local npc = npc_of(a, b)
+  local d = current(npc:id())
+  if not (d and d.cand) then
+    return
+  end
+  local ok = errand.start(npc, {
+    kind = kind,
+    base_id = d.cand.base_id,
+    faction = d.cand.faction,
+    trader_squad_id = d.cand.trader_squad_id,
+    level_id = d.cand.level_id,
+    share = haggled and d.new_share or d.share
+  })
+  if ok then
+    draft = nil
+  end
+end
+
+function start_local(a, b) start(a, b, "local", false) end
+function start_remote(a, b) start(a, b, "remote", false) end
+function start_remote_haggled(a, b) start(a, b, "remote", true) end
+
+-- Отказ: перерыв на вопрос
+function on_refused(a, b)
+  local d = current(npc_of(a, b):id())
+  if d and d.squad_id then
+    errand.set_cooldown(d.squad_id, "refuse")
+  end
+  draft = nil
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Тексты с подстановками (<script_text>): (собеседник, id диалога, id фразы)
+----------------------------------------------------------------------------------------------------------------------
+local function draft_any()
+  return current(nil)
+end
+
+-- «Можно. До «<база>» недалеко. Сколько мне с выручки?»
+function t_local_offer()
+  local d = draft_any()
+  return common.text("st_gwd_ce_local_offer", d and d.cand and common.base_title(d.cand.base_id) or "?")
+end
+
+-- «Как договаривались - <доля>%.»
+function t_local_share()
+  local d = draft_any()
+  return common.text("st_gwd_ce_local_share", common.percent(d and d.share or common.npc_share()))
+end
+
+-- «До «<база>» на <локация>? Ладно, сбегаю. Но доля та же - <доля>%.»
+function t_remote_agree()
+  local d = draft_any()
+  local cand = d and d.cand
+  return common.text("st_gwd_ce_remote_agree", cand and common.base_title(cand.base_id) or "?",
+    cand and common.level_title(cand.level_id) or "?", common.percent(d and d.share or common.npc_share()))
+end
+
+-- Враг на пути для реплики: группировка или «мутанты»
+local function enemy_text(d)
+  if not (d and d.top) then
+    return common.text("st_gwd_ce_enemy_unknown")
+  end
+  if common.is_monster_faction(d.top) then
+    return common.text("st_gwd_ce_enemy_mutants")
+  end
+  return common.faction_title(d.top)
+end
+
+-- «По дороге <враги>. Не пойду.»
+function t_refuse()
+  return common.text("st_gwd_ce_remote_refuse", enemy_text(draft_any()))
+end
+
+-- «По пути <враги>. Я жить хочу. Нет.»
+function t_refuse_high()
+  return common.text("st_gwd_ce_remote_refuse_high", enemy_text(draft_any()))
+end
+
+-- «Давай ты сбегаешь и заберёшь себе больше - <доля>%?»
+function t_haggle()
+  local d = draft_any()
+  return common.text("st_gwd_ce_haggle", common.percent(d and d.new_share or common.npc_share()))
+end
+
+-- «За <доля>% - уговорил. Жди.»
+function t_haggle_ok()
+  local d = draft_any()
+  return common.text("st_gwd_ce_haggle_ok", common.percent(d and d.new_share or common.npc_share()))
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Диалог поручения
+----------------------------------------------------------------------------------------------------------------------
+local function phase_is(a, b, phase)
+  local rec = errand.of_npc(npc_of(a, b))
+  return rec ~= nil and rec.phase == phase
+end
+
+function p_go_local(a, b) return phase_is(a, b, "go_local") end
+function p_trading(a, b) return phase_is(a, b, "trading") end
+function p_go_exit(a, b) return phase_is(a, b, "go_exit") end
+
+-- Запасной ответ на «Ну как, продал?»: поручение закончилось (продал, снято) или фаза сменилась, пока игрок выбирал
+-- реплику - иначе у НПС нет ответа и движок падает «No available phrase to say»
+function p_other(a, b)
+  local rec = errand.of_npc(npc_of(a, b))
+  return not (rec and (rec.phase == "go_local" or rec.phase == "trading" or rec.phase == "go_exit"))
+end
+
+-- «Бросай, пошли со мной»: поручение снято, вещи остаются у бойцов
+function on_cancel(a, b)
+  local rec, squad = errand.of_npc(npc_of(a, b))
+  if rec and squad then
+    errand.finish(squad.id, "cancelled by the actor")
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- «Давай переложим вещи»: свободный двусторонний обмен с напарником
+----------------------------------------------------------------------------------------------------------------------
+-- Окно обмена базы с живым напарником - npc:use(db.actor), режим меню 4 (как «Обмен» базы: dialogs.free_trade_with_npc).
+-- Что из вещей напарника видно и можно забрать, движок спрашивает у actor_menu_inventory.CInventory_ItemAvailableToTrade
+-- (CInventory::AddAvailableItems, functor по имени на каждый вызов). База отдаёт там только вещи, которые игрок сам
+-- одолжил напарнику (companion_borrow_item). Аддон ставит на эту функцию around-хук (gwd_companion_extended_main): пока
+-- открыт обмен, начатый этой веткой, - и только с этим НПС, - видно всё, кроме снаряжения (слоты 1..12 и руки) и
+-- непередаваемых вещей (can_trade = false, quest_item, gw_task_item). Своё
+-- снаряжение напарник не отдаёт: оружие в руках и в слотах, надетая броня - то, чем он воюет; сняв их на ходу, можно
+-- оставить бойца без оружия посреди боя. Отдать ему лучший ствол можно - он сам его возьмёт в слот, а прежний окажется
+-- в рюкзаке, и его можно забрать. Остальное время (в т.ч. «Обмен» базы) хук передаёт вызов базе без изменений.
+-- Движок со снаряжением напарника (plans/addon_companion_extended/npc_equipment.md): окно открывается в режиме
+-- снаряжения (ActorMenu.set_partner_equipment) - слоты и пояс окна показывают вещи напарника, игрок меняет их сам;
+-- рюкзак напарника движок показывает без слотов и пояса, фильтр ниже по-прежнему прячет в нём непередаваемое. Правила
+-- переноса и модель по костюму - gwd_companion_extended_equipment. Старый движок - окно как раньше.
+-- Флаг обмена: {npc_id, opened, tg}; снимается, когда меню закрылось (actor_menu_mode_changed) или окно так и не
+-- открылось за EXCHANGE_OPEN_MS
+EXCHANGE_OPEN_MS = 3000
+local exchange = nil
+
+-- Ветка видна тем же напарникам, что и продажа
+function can_exchange(a, b)
+  return can_ask(a, b)
+end
+
+-- Действие фразы: открыть обмен (с движком снаряжения - в режиме снаряжения напарника)
+function open_exchange(a, b)
+  local npc = npc_of(a, b)
+  exchange = {npc_id = npc:id(), opened = false, tg = time_global()}
+  local equip = gwd_companion_extended_equipment.prepare_exchange(npc)
+  log("exchange: open with %s%s", npc:name(), equip and " (equipment mode)" or "")
+  local hud = get_hud()
+  if hud then
+    hud:HideActorMenu()
+  end
+  -- запрос режима - после HideActorMenu (закрытие окна снимает невыполненный запрос) и прямо перед use
+  if equip then
+    ActorMenu.set_partner_equipment(npc:id())
+  end
+  npc:use(db.actor)
+end
+
+-- Смена режима меню актора: обмен открылся (4) / закрылся
+function on_menu_mode(mode, last_mode)
+  if not exchange then
+    return
+  end
+  if mode == 4 then
+    exchange.opened = true
+  elseif exchange.opened then
+    log("exchange: closed")
+    exchange = nil
+  end
+end
+
+-- Окно так и не открылось - снять флаг (зовёт апдейт поручений)
+function exchange_tick()
+  if exchange and not exchange.opened then
+    local tg = time_global()
+    if tg < exchange.tg or tg - exchange.tg > EXCHANGE_OPEN_MS then
+      exchange = nil
+    end
+  end
+end
+
+-- Идёт обмен этой ветки с НПС npc
+function exchange_with(npc)
+  return exchange ~= nil and npc ~= nil and npc:id() == exchange.npc_id
+end
+
+-- around-хук на actor_menu_inventory.CInventory_ItemAvailableToTrade(npc, item). В обмене ветки не видны снаряжение и
+-- вещи, которые база считает непередаваемыми (решение разработчика 2026-11-14): can_trade = false, quest_item,
+-- gw_task_item (gwd_companion_extended_loot.blocked_section; окно обыска фильтр движка CanTrade не применяет, for_trade =
+-- false в CUIActorMenu::InitDeadBodySearchMode)
+function item_available_hook(next_fn, npc, item)
+  if exchange_with(npc) and item then
+    return not loot.is_equipped(npc, item) and not loot.blocked_section(item:section())
+  end
+  return next_fn(npc, item)
+end

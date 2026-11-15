@@ -1,0 +1,244 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<!--
+  Строки аддона gwd_companion_extended (английский). Те же id - в text\rus\: отката на другой язык нет.
+  Подстановки %s / %d заполняет скрипт (string.format); %% - знак процента.
+-->
+<string_table>
+
+    <!-- Вкладка настроек и опции (gwd_companion_extended_main.register_options) -->
+    <string id="ui_mm_gwd_companion_extended">
+        <text>Extended companions</text>
+    </string>
+    <string id="ui_mm_gwd_ce_enabled">
+        <text>Companion sells the loot</text>
+    </string>
+    <string id="ui_mm_gwd_ce_enabled_hint">
+        <text>The dialog "Can you go and sell the stuff you found?" with a hired companion. Off - no dialog, errands already given are finished.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_wait_spot">
+        <text>Mark of a waiting companion</text>
+    </string>
+    <string id="ui_mm_gwd_ce_wait_spot_hint">
+        <text>A companion who sold the loot and waits for you at a base is marked on the PDA map.</text>
+    </string>
+
+    <!-- Диалог «Продай найденное» (gwd_companion_extended_dialogs.xml, gwd_ce_sell_loot) -->
+    <string id="st_gwd_ce_ask">
+        <text>Can you go and sell the stuff you found?</text>
+    </string>
+    <string id="st_gwd_ce_nothing">
+        <text>I haven't found anything. Nothing to sell.</text>
+    </string>
+    <string id="st_gwd_ce_few">
+        <text>Not worth running around for a few trinkets. Later, when there's more.</text>
+    </string>
+    <string id="st_gwd_ce_wounded">
+        <text>I'd better patch myself up first, then run errands.</text>
+    </string>
+    <string id="st_gwd_ce_combat">
+        <text>Are you serious? They're shooting here!</text>
+    </string>
+    <string id="st_gwd_ce_surge">
+        <text>An emission is coming. Let's wait it out, then I'll go.</text>
+    </string>
+    <string id="st_gwd_ce_cooldown">
+        <text>I told you - not now. Leave it for a while.</text>
+    </string>
+    <string id="st_gwd_ce_tired">
+        <text>I've just come back. Let me catch my breath.</text>
+    </string>
+    <!-- запасной ответ НПС: решение разговора потерялось (без него движок падает «No available phrase to say») -->
+    <string id="st_gwd_ce_not_now">
+        <text>Not now. Later.</text>
+    </string>
+    <string id="st_gwd_ce_local_offer">
+        <text>Sure. "%s" isn't far. What's my cut?</text>
+    </string>
+    <string id="st_gwd_ce_local_share">
+        <text>As agreed - %d%%.</text>
+    </string>
+    <string id="st_gwd_ce_local_no">
+        <text>Never mind.</text>
+    </string>
+    <string id="st_gwd_ce_local_go">
+        <text>Deal. I'll be back soon.</text>
+    </string>
+    <string id="st_gwd_ce_nobody_here">
+        <text>There's none of ours around here.</text>
+    </string>
+    <string id="st_gwd_ce_ask_neighbour">
+        <text>Maybe in the next area?</text>
+    </string>
+    <string id="st_gwd_ce_nobody_there">
+        <text>No bases of ours in the next areas either.</text>
+    </string>
+    <string id="st_gwd_ce_ask_remote">
+        <text>Maybe you'll run to a trader in the next area?</text>
+    </string>
+    <string id="st_gwd_ce_later">
+        <text>Fine, later.</text>
+    </string>
+    <string id="st_gwd_ce_remote_agree">
+        <text>To "%s" in %s? All right, I'll go. Same cut though - %d%%.</text>
+    </string>
+    <string id="st_gwd_ce_remote_risky">
+        <text>Risky, but fine. Don't get bored.</text>
+    </string>
+    <string id="st_gwd_ce_remote_refuse">
+        <text>There are %s on the way. I'm not going.</text>
+    </string>
+    <string id="st_gwd_ce_remote_refuse_high">
+        <text>On the way there are %s, lots of them. I want to live. No.</text>
+    </string>
+    <string id="st_gwd_ce_enemy_mutants">
+        <text>mutants</text>
+    </string>
+    <string id="st_gwd_ce_enemy_unknown">
+        <text>strangers</text>
+    </string>
+    <string id="st_gwd_ce_haggle">
+        <text>How about you go and keep more - %d%%?</text>
+    </string>
+    <string id="st_gwd_ce_haggle_ok">
+        <text>For %d%% - you've talked me into it. Wait for me.</text>
+    </string>
+    <string id="st_gwd_ce_haggle_fail">
+        <text>Keep it all for all I care - my hide is worth more.</text>
+    </string>
+    <string id="st_gwd_ce_together">
+        <text>Then let's go together, you'll sell it on the way.</text>
+    </string>
+    <string id="st_gwd_ce_together_ok">
+        <text>Now that's a different story.</text>
+    </string>
+    <string id="st_gwd_ce_whatever">
+        <text>Fine then.</text>
+    </string>
+
+    <!-- Диалог поручения (gwd_ce_errand_status) -->
+    <string id="st_gwd_ce_status_ask">
+        <text>So, did you sell it?</text>
+    </string>
+    <string id="st_gwd_ce_status_trading">
+        <text>Still haggling, give me a minute.</text>
+    </string>
+    <string id="st_gwd_ce_status_going">
+        <text>On my way to the trader, don't distract me.</text>
+    </string>
+    <string id="st_gwd_ce_status_leaving">
+        <text>Heading to the next area, I'll sell it there.</text>
+    </string>
+    <string id="st_gwd_ce_status_cancel">
+        <text>Drop it, come with me.</text>
+    </string>
+    <string id="st_gwd_ce_status_cancel_ok">
+        <text>As you say. I'll keep the stuff for now.</text>
+    </string>
+    <!-- запасной ответ на «Ну как, продал?»: поручение уже закончилось -->
+    <string id="st_gwd_ce_status_done">
+        <text>It's done already.</text>
+    </string>
+    <string id="st_gwd_ce_status_ok">
+        <text>All right, I won't bother you.</text>
+    </string>
+
+    <!-- Диалог «Давай переложим вещи» (gwd_ce_exchange) -->
+    <string id="st_gwd_ce_exchange">
+        <text>Let's swap some stuff.</text>
+    </string>
+
+    <!-- Пункт контекстного меню инвентаря (меню регистрирует API контекстного меню, зовёт gwd_companion_extended_common.toggle_kept) -->
+    <string id="st_gwd_ce_menu_keep">
+        <text>Don't sell</text>
+    </string>
+    <string id="st_gwd_ce_menu_unkeep">
+        <text>Allow selling</text>
+    </string>
+
+    <!-- Сообщения в ПДА от напарника (gwd_companion_extended_errand.news); %d шт. - число проданных вещей -->
+    <string id="st_gwd_ce_news_sold_local">
+        <text>Sold everything at "%s": %d item(s) for %d RU. Your %d RU are already in your account. Coming back.</text>
+    </string>
+    <string id="st_gwd_ce_news_sold_remote">
+        <text>Made it to "%s" (%s), sold everything: %d item(s) for %d RU. Your %d RU are already in your account.</text>
+    </string>
+    <string id="st_gwd_ce_news_sold_left">
+        <text>Sold at "%s": %d item(s) for %d RU. Your %d RU are already in your account. You left - I'm waiting for you at the base.</text>
+    </string>
+    <string id="st_gwd_ce_news_kept">
+        <text>I didn't sell what you marked "Don't sell": %d item(s).</text>
+    </string>
+    <string id="st_gwd_ce_news_medicine">
+        <text>We kept some medicine for ourselves: %d item(s).</text>
+    </string>
+    <!-- Приписка к сообщению о продаже союзного отряда (наценка allied_sell_markup): %d - процент, %d - прибавка в RU -->
+    <string id="st_gwd_ce_news_markup">
+        <text>Allies get a better deal - a %d%% markup: +%d RU.</text>
+    </string>
+    <string id="st_gwd_ce_news_nothing">
+        <text>They took nothing from me at "%s". I've still got the stuff, coming back.</text>
+    </string>
+    <string id="st_gwd_ce_news_trader_lost">
+        <text>There's no trader at "%s" any more. I've still got the stuff, coming back.</text>
+    </string>
+    <string id="st_gwd_ce_news_base_lost">
+        <text>"%s" isn't ours any more - the base was taken. No sale, I've still got the stuff, coming back.</text>
+    </string>
+    <string id="st_gwd_ce_news_base_lost_wait">
+        <text>"%s" was taken, can't wait there. Leaving it, coming to you.</text>
+    </string>
+    <string id="st_gwd_ce_news_busy">
+        <text>We're busy with the sale - that order isn't for us.</text>
+    </string>
+    <string id="st_gwd_ce_news_interrupted">
+        <text>Didn't make it to the trader at "%s". I've still got the stuff.</text>
+    </string>
+    <string id="st_gwd_ce_news_wait">
+        <text>Waiting for you at "%s" (%s).</text>
+    </string>
+    <string id="st_gwd_ce_news_return">
+        <text>Coming to you.</text>
+    </string>
+
+    <!-- Метка ждущего напарника на карте ПДА -->
+    <string id="st_gwd_ce_spot_wait">
+        <text>%s waits at "%s"</text>
+    </string>
+
+    <!-- Снаряжение напарника: бронепластина на его поясе износилась до нуля (%s - название пластины) -->
+    <string id="st_gwd_ce_plate_destroyed">
+        <text>The armor plate "%s" is destroyed.</text>
+    </string>
+
+    <!-- Приказ «Атаковать базу» в меню команд напарникам (gwd_companion_extended_orders): заголовок столбика, кнопка
+         (%s - название базы), сообщения командира отряда -->
+    <string id="st_gwd_ce_orders_column">
+        <text>Capture bases</text>
+    </string>
+    <string id="st_gwd_ce_orders_attack">
+        <text>Attack "%s"</text>
+    </string>
+    <string id="st_gwd_ce_orders_news_start">
+        <text>Got it, moving on "%s"!</text>
+    </string>
+    <string id="st_gwd_ce_orders_news_captured">
+        <text>"%s" is ours, our guide is at the base now. Coming back to you.</text>
+    </string>
+    <string id="st_gwd_ce_orders_news_no_hold">
+        <text>"%s" is cleared, but there is nobody to hold it. Coming back to you.</text>
+    </string>
+    <string id="st_gwd_ce_orders_news_foreign">
+        <text>We're not of your faction - we won't take bases for it.</text>
+    </string>
+    <string id="st_gwd_ce_orders_news_cleared">
+        <text>"%s" is cleared. Coming back to you.</text>
+    </string>
+    <string id="st_gwd_ce_orders_news_lost">
+        <text>You're too far away - calling off the assault on "%s", coming to you.</text>
+    </string>
+
+    <!-- Снаряжение напарника: в слот оружия выдан ствол, к которому у напарника нет патронов (%s - название ствола) -->
+    <string id="st_gwd_ce_no_ammo">
+        <text>No ammo for "%s". I will fight with something else for now.</text>
+    </string>
+</string_table>

@@ -1,0 +1,487 @@
+-- gwd_companion_extended_loot - учёт добычи напарников (ledger) и отбор вещей к продаже.
+--
+-- Маркера «найдено» у предмета нет, а id предмета меняется (подбор с земли создаёт предмет заново, офлайн-упаковка
+-- инвентаря отряда тоже), поэтому учёт ведётся по НПС и секциям: ledger[id НПС] = {name, items = {[секция] = {n,
+-- cond, cost}}} - сколько предметов секции НПС нашёл, сумма их состояний и цен (для средних). Решение разработчика
+-- (2026-11-14): ledger и продажа - по каждому бойцу отряда, своё найденное.
+--
+-- Откуда берётся: событие npc_on_item_take (см. on_item_take). Обыск трупов и подбор с земли идут разными путями:
+-- эвалюаторы - нативные в плагине gw_npc (gather_items / corpse_exist), действия - Lua базы (xr_corpse_detection
+-- шлёт npc_on_get_all_from_corpse только из своего действия) или собственный подбор движка; npc_on_item_take приходит
+-- при любом из них. Ловушка: событие приходит и на весь инвентарь при выходе НПС в онлайн - такие отсеиваются окном
+-- spawn_grace_ms после npc_on_net_spawn.
+-- Чистка: смерть бойца (squad_on_npc_death) - его учёт снимается, добыча остаётся на трупе; проданное списывается;
+-- записи НПС, которые больше не напарники, удаляет редкая уборка (prune).
+--
+-- Что продаётся (sellable): огнестрельное оружие, бронекостюмы и шлемы из рюкзака - всегда, без учёта (решения
+-- 2026-11-14: своё оружие НПС держит в слотах и в руках, свою броню и шлем - надетыми); остальное (патроны, медицина,
+-- еда, мелочь) - вещь, чья секция есть в учёте бойца (не больше учтённого числа); медицина - излишек сверх
+-- medicine_keep (6) штук каждой секции, без учёта. И всё это
+--   - не в слотах 1..12 и не в руках (своё снаряжение НПС не продаётся, В3);
+--   - без пометки «Не продавать» (gwd_companion_extended_common.is_kept); вещи, отданные игроком через обмен, продаются;
+--   - can_trade, не quest_item и не gw_task_item;
+--   - состояние не ниже buy_item_condition_factor торговца (min_condition настроек, если торговец неизвестен).
+
+local log = gwd_companion_extended_common.log
+local setting = gwd_companion_extended_common.setting
+
+-- Учёт: [id НПС] = {name = имя объекта (проверка, что id не достался другому), items = {[секция] = {n, cond, cost}}}
+ledger = {}
+
+-- Флаги секций (system.ltx не меняется за игру): [секция] = true - нельзя продавать
+local blocked_cache = {}
+
+----------------------------------------------------------------------------------------------------------------------
+-- Запись
+----------------------------------------------------------------------------------------------------------------------
+-- Боец отряда-напарника
+local function is_companion_npc(npc)
+  return npc ~= nil and gwd_companion_extended_common.companion_squad_of(npc) ~= nil
+end
+
+-- Добавить предмет в учёт НПС
+function add(npc_id, npc_name, section, cond, cost)
+  if not (npc_id and section) then
+    return
+  end
+  local rec = ledger[npc_id]
+  if not rec or rec.name ~= npc_name then
+    rec = {name = npc_name, items = {}}
+    ledger[npc_id] = rec
+  end
+  local e = rec.items[section]
+  if not e then
+    e = {n = 0, cond = 0, cost = 0}
+    rec.items[section] = e
+  end
+  e.n = e.n + 1
+  e.cond = e.cond + (tonumber(cond) or 1)
+  e.cost = e.cost + (tonumber(cost) or 0)
+end
+
+-- Списать один предмет секции из учёта НПС (продан)
+function consume(npc_id, section)
+  local rec = ledger[npc_id]
+  local e = rec and rec.items[section]
+  if not e then
+    return
+  end
+  if e.n <= 1 then
+    rec.items[section] = nil
+  else
+    local k = (e.n - 1) / e.n
+    e.n = e.n - 1
+    e.cond = e.cond * k
+    e.cost = e.cost * k
+  end
+  if next(rec.items) == nil then
+    ledger[npc_id] = nil
+  end
+end
+
+-- Сколько предметов секции учтено у НПС
+function counted(npc_id, section)
+  local rec = ledger[npc_id]
+  local e = rec and rec.items[section]
+  return e and e.n or 0
+end
+
+-- Всё учтённое у НПС (копия): {[секция] = n}
+function items_of(npc_id)
+  local out = {}
+  local rec = ledger[npc_id]
+  if rec then
+    for sec, e in pairs(rec.items) do
+      out[sec] = e.n
+    end
+  end
+  return out
+end
+
+-- Когда НПС вышел в онлайн (npc_on_net_spawn): мс time_global. Предметы, которые приходят к НПС вскоре после выхода в
+-- онлайн, - не добыча: движок отдаёт событие взятия на каждый предмет инвентаря при спавне, офлайн-упаковка отряда
+-- (sim_squad_scripted.unpack_online_inventory) создаёт их заново, gm_armament и другие скрипты выдают снаряжение на
+-- спавне. В сейв не идёт
+local spawned_at = {}
+
+-- НПС вышел в онлайн
+function on_npc_spawn(npc)
+  if npc then
+    spawned_at[npc:id()] = time_global()
+  end
+end
+
+-- Сколько предметов учтено у НПС (всего)
+function total_of(npc_id)
+  local n = 0
+  local rec = ledger[npc_id]
+  if rec then
+    for _, e in pairs(rec.items) do
+      n = n + e.n
+    end
+  end
+  return n
+end
+
+-- Предмет пришёл в инвентарь НПС: npc_on_item_take(npc, item). Единственный источник учёта: событие шлёт движок
+-- (CInventoryOwner::OnItemTake) при любом пути - обыск трупа xr_corpse_detection (corpse:transfer_item), подбор с земли
+-- xr_gather_items (transfer_item / alife():create с родителем), собственный подбор движка (менеджер предметов
+-- сталкера) - и при любом решателе: эвалюаторы обыска и подбора gw_npc нативные, действия - Lua базы или движок.
+-- Не считается:
+--   - НПС не боец отряда-напарника или мёртв;
+--   - пока не прошло spawn_grace_ms после выхода НПС в онлайн (инвентарь при спавне, распаковка, снаряжение);
+--     выход в онлайн пропущен (аддон перезагружен) - отсчёт с первого события;
+--   - открыто окно торговли, апгрейда или обмена (ActorMenu: режим 2 и выше) - вещи даёт игрок.
+-- До всех проверок: вещь, которую бойцу вернула офлайн-упаковка отряда, получает пометку «Не продавать», если такая
+-- вещь была помечена до ухода в офлайн (gwd_companion_extended_common.kept_restore_item)
+function on_item_take(npc, item)
+  if not (npc and item and npc:alive()) or not is_companion_npc(npc) then
+    return
+  end
+  local id = npc:id()
+  gwd_companion_extended_common.kept_restore_item(id, item:id(), item:section())
+  local tg = time_global()
+  local since = spawned_at[id]
+  if not since or tg < since then
+    spawned_at[id] = tg
+    return
+  end
+  if tg - since < setting("spawn_grace_ms", 10000) then
+    return
+  end
+  local mode = ActorMenu.get_menu_mode()
+  if mode and mode >= 2 then
+    log("loot: %s got %s from the player (menu mode %s) - not counted", npc:name(), item:section(), tostring(mode))
+    return
+  end
+  add(id, npc:name(), item:section(), item:condition(), item:cost())
+  log("loot: %s found %s (%s item(s) counted)", npc:name(), item:section(), tostring(total_of(id)))
+end
+
+-- Игрок забрал вещь у бойца в окне обмена («Давай переложим вещи» и «Обмен» базы, режим меню 4): учёт секции
+-- уменьшается на одну вещь (решение разработчика 2026-11-14) - иначе потом боец продал бы свою вещь той же секции.
+-- Учёт ведётся по вещам (пачка патронов - одна вещь, сколько в ней патронов - не важно), списывается тоже одна.
+-- Перенос в окне движок шлёт парой (CUIActorMenu move_item_from_to: GE_TRADE_SELL бойцу, GE_TRADE_BUY актору):
+-- npc_on_item_drop бойца запоминает вещь, actor_on_item_take с тем же id подтверждает - так не считаются расход вещи
+-- бойцом и любое другое выпадение из его инвентаря. Вещь, которую игрок сам отдал бойцу (companion_borrow_item базы:
+-- метка держится до удаления предмета), и забрал обратно, учёт не трогает - её в учёте не было.
+-- giving: [id вещи] = {npc_id, section}; в сейв не идёт, чистится, когда окно закрыто (giving_reset)
+local giving = {}
+
+function on_npc_item_drop(npc, item)
+  if not (npc and item) or ActorMenu.get_menu_mode() ~= 4 then
+    return
+  end
+  if not npc:alive() or not is_companion_npc(npc) then
+    return
+  end
+  giving[item:id()] = {npc_id = npc:id(), section = item:section()}
+end
+
+function on_actor_item_take(item)
+  local id = item and item:id()
+  local g = id and giving[id]
+  if not g then
+    return
+  end
+  giving[id] = nil
+  local m_data = alife_storage_manager.get_state()
+  local borrow = m_data and m_data.companion_borrow_item
+  if borrow and borrow[id] then
+    log("loot: the player took back his own %s from %s - the ledger is not changed", g.section, tostring(g.npc_id))
+    return
+  end
+  if counted(g.npc_id, g.section) > 0 then
+    consume(g.npc_id, g.section)
+    log("loot: the player took %s from %s - %s left in the ledger", g.section, tostring(g.npc_id),
+      tostring(counted(g.npc_id, g.section)))
+  end
+end
+
+-- Окно обмена закрыто: незавершённые передачи забываются
+function giving_reset()
+  if next(giving) ~= nil then
+    giving = {}
+  end
+end
+
+-- Боец погиб: его учёт снимается (добыча на трупе; решение 2026-11-14 «боец погиб в пути»)
+function on_npc_death(squad, se_npc)
+  if not se_npc then
+    return
+  end
+  gwd_companion_extended_common.kept_owner_gone(se_npc.id)
+  if ledger[se_npc.id] then
+    log("loot: the ledger of %s dropped (death)", tostring(se_npc.id))
+    ledger[se_npc.id] = nil
+  end
+end
+
+-- Уборка: записи, чей НПС пропал, погиб, сменил id или больше не напарник (и ждущие пометки «Не продавать» таких НПС)
+function prune()
+  gwd_companion_extended_common.kept_prune()
+  for id, rec in pairs(ledger) do
+    local se = alife_object(id)
+    local keep = se ~= nil and se:name() == rec.name and se:alive()
+    if keep then
+      local squad = se.group_id and se.group_id ~= MAX_COUNT_ID_SIZE and alife_object(se.group_id)
+      keep = squad ~= nil and axr_companions.companion_squads[squad.id] ~= nil
+    end
+    if not keep then
+      ledger[id] = nil
+    end
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Отбор к продаже
+----------------------------------------------------------------------------------------------------------------------
+-- Секцию нельзя продавать вообще: can_trade = false, quest_item, gw_task_item
+function blocked_section(section)
+  local b = blocked_cache[section]
+  if b ~= nil then
+    return b
+  end
+  local ini = system_ini()
+  b = ini:r_bool_ex(section, "can_trade", true) == false or ini:r_bool_ex(section, "quest_item", false) == true or
+    ini:r_bool_ex(section, "gw_task_item", false) == true
+  blocked_cache[section] = b
+  return b
+end
+
+-- Снаряжение НПС: {[id] = "slot N" | "hands"} - всё в слотах 1..12 (нож, пистолет и основной ствол, гранаты, бинокль,
+-- броня, шлем ...) и оружие в руках. Лучшее оружие (best_weapon) отдельно не бережётся (решение 2026-11-14): у живого
+-- сталкера слоты работают, своё оружие он держит в слотах 2 / 3, лишнее лежит в рюкзаке
+local function equipped_ids(npc)
+  local out = {}
+  for i = 1, 12 do
+    local it = npc:item_in_slot(i)
+    if it then
+      out[it:id()] = "slot " .. i
+    end
+  end
+  local ai = npc:active_item()
+  if ai then
+    out[ai:id()] = "hands"
+  end
+  -- ствол игрока, который боец на время боя вынул из слота 2 / 3 (нет патронов) и сменил заряженным из рюкзака (движок,
+  -- npc:equipment_swapped; gwd_companion_extended_equipment): он лежит в рюкзаке, но это снаряжение - не продаётся
+  if npc.equipment_swapped then
+    for slot = 2, 3 do
+      local sid = npc:equipment_swapped(slot)
+      if sid and sid >= 0 then
+        out[sid] = "swapped"
+      end
+    end
+  end
+  return out
+end
+
+-- Вещь на поясе НПС: пояс есть только у бойца, которому игрок настраивает снаряжение (флаг движка
+-- set_equipment_editable, gwd_companion_extended_equipment) - артефакты и бронепластины, которые игрок ему надел
+local function on_belt(npc, item)
+  return npc:belt_count() > 0 and npc:is_on_belt(item)
+end
+
+-- Предмет - снаряжение НПС (слоты 1..12, руки или пояс)
+function is_equipped(npc, item)
+  local id = item:id()
+  local ai = npc:active_item()
+  if ai and ai:id() == id then
+    return true
+  end
+  for i = 1, 12 do
+    local it = npc:item_in_slot(i)
+    if it and it:id() == id then
+      return true
+    end
+  end
+  return on_belt(npc, item)
+end
+
+-- Огнестрельное оружие: IsWeapon базы без ножей (автоматический дробовик - класс wpn_auto_shotgun_s, он в таблице
+-- IsWeapon есть). Гранаты, патроны, бинокль, болт - не оружие здесь. Только имена clsid, которые использует сама база:
+-- clsid - класс luabind, чтение не экспортированного имени (clsid.wpn_auto_shotgun) - ошибка «no static ... in class
+-- 'clsid'» (игра на этом падала, 2026-11-14)
+local knife_classes = nil
+
+function is_firearm(item)
+  local c = item:clsid()
+  if knife_classes == nil then
+    knife_classes = {[clsid.wpn_knife] = true, [clsid.wpn_knife_s] = true}
+  end
+  if knife_classes[c] then
+    return false
+  end
+  return IsWeapon(item, c) == true
+end
+
+-- Продаётся из рюкзака всегда, без учёта (решения 2026-11-14): огнестрельное оружие, бронекостюмы и шлемы. Надетое и
+-- оружие в слотах / руках - снаряжение бойца, оно отсеивается раньше
+function is_free(item)
+  return is_firearm(item) or IsOutfit(item) == true or IsHeadgear(item) == true
+end
+
+-- Медицина - как у базы: utils.item_category(предмет) == "medical" (категория debugger_category секции; тот же способ
+-- в правиле accept = {category = "medical"} заданий)
+function is_medicine(item)
+  return utils.item_category(item) == "medical"
+end
+
+-- Порционная вещь, которую уже начали (max_uses > 1 и использована не вся: часть стимуляторов, водка, ИРП, наборы
+-- ремонта). У секций с use_condition состояние = доля оставшихся порций (eatable_item.cpp), поэтому торговец не берёт
+-- её, только если доля ниже его порога. Это не износ: такую вещь боец не выкидывает, она остаётся у него (kept,
+-- why = "portions"). Не порционная вещь - get_max_uses() = 0
+function is_partly_used(item)
+  local max = item:get_max_uses()
+  return max ~= nil and max > 1 and item:get_remaining_uses() < max
+end
+
+-- Насколько вещь полная: доля оставшихся порций у порционной, состояние у остальных (медицина: продаются самые полные)
+local function fullness(item)
+  local max = item:get_max_uses()
+  if max ~= nil and max > 1 then
+    return item:get_remaining_uses() / max
+  end
+  return item:condition()
+end
+
+-- Вещи бойца к продаже. Возвращает три массива {item, section, id, free, why}:
+--   picks    - продать: оружие, броня и шлемы из рюкзака (free = true - без учёта), излишек медицины сверх
+--              medicine_keep каждой секции (free = true) и прочее найденное (по учёту, не больше учтённого числа);
+--   rejected - такие же вещи, которые торговец не возьмёт по состоянию (ниже cond_factor): при продаже боец их
+--              выкидывает (gwd_companion_extended_errand.sell_squad);
+--   kept     - что остаётся и почему (для лога и сообщения): снаряжение оружием / бронёй (why = "slot N" / "hands"),
+--              пометка «Не продавать» ("kept", любая вещь), медицина, которую боец оставил себе ("medicine"), секция без
+--              торговли ("blocked"), начатая порционная вещь из продаваемого ("portions": торговец не берёт, но это не
+--              износ - не выкидывается, is_partly_used).
+-- Вещи, которые игрок отдал бойцу через обмен (companion_borrow_item базы), продаются как обычные (решение
+-- 2026-11-14). Никогда не продаются: снаряжение (слоты 1..12, руки, пояс), помеченное «Не продавать», can_trade = false,
+-- quest_item, gw_task_item. cond_factor - порог состояния торговца (nil - min_condition). Перед отбором бойцу
+-- возвращаются пометки, которые ждут вещей после офлайн-упаковки (gwd_companion_extended_common.kept_restore)
+function pick_sellable(npc, cond_factor)
+  local out, rejected, kept = {}, {}, {}
+  gwd_companion_extended_common.kept_restore(npc)
+  local items = items_of(npc:id())
+  cond_factor = cond_factor or setting("min_condition", 0.3)
+  local equipped = equipped_ids(npc)
+  local belt = npc:belt_count() > 0
+  local taken = {}
+  local medicine = {}   -- [секция] = массив вещей (не снаряжение, без пометки)
+  local med_order = {}
+  npc:iterate_inventory(function(owner, item)
+    local id = item:id()
+    local sec = item:section()
+    local free = is_free(item)
+    -- снаряжение: слоты, руки и пояс (что игрок надел бойцу, не продаётся)
+    local why = equipped[id] or (belt and npc:is_on_belt(item) and "belt")
+    if why then
+      if free then
+        kept[#kept + 1] = {item = item, section = sec, id = id, free = true, why = why}
+      end
+      return
+    end
+    if gwd_companion_extended_common.is_kept(id) then
+      kept[#kept + 1] = {item = item, section = sec, id = id, free = free, why = "kept"}
+      return
+    end
+    if blocked_section(sec) then
+      if free then
+        kept[#kept + 1] = {item = item, section = sec, id = id, free = true, why = "blocked"}
+      end
+      return
+    end
+    if not free and is_medicine(item) then
+      if not medicine[sec] then
+        medicine[sec] = {}
+        med_order[#med_order + 1] = sec
+      end
+      table.insert(medicine[sec], {item = item, section = sec, id = id, free = true})
+      return
+    end
+    local left = items[sec]
+    if not free and not (left and left > (taken[sec] or 0)) then
+      return
+    end
+    local pick = {item = item, section = sec, id = id, free = free}
+    if item:condition() < cond_factor then
+      if is_partly_used(item) then
+        pick.why = "portions"
+        kept[#kept + 1] = pick
+      else
+        rejected[#rejected + 1] = pick
+      end
+      return
+    end
+    if not free then
+      taken[sec] = (taken[sec] or 0) + 1
+    end
+    out[#out + 1] = pick
+  end, npc)
+  -- медицина: каждой секции боец оставляет себе medicine_keep штук, излишек продаётся (решение 2026-11-14); продаются
+  -- самые полные (начатые порционные и поношенные остаются в запасе бойца первыми)
+  local keep = math.floor(setting("medicine_keep", 6))
+  for _, sec in ipairs(med_order) do
+    local list = medicine[sec]
+    for _, pick in ipairs(list) do
+      pick.full = fullness(pick.item)
+    end
+    table.sort(list, function(x, y)
+      if x.full ~= y.full then
+        return x.full > y.full
+      end
+      return x.id < y.id
+    end)
+    for i, pick in ipairs(list) do
+      if i <= #list - keep then
+        if pick.item:condition() >= cond_factor then
+          out[#out + 1] = pick
+        elseif is_partly_used(pick.item) then
+          pick.why = "portions"
+          kept[#kept + 1] = pick
+        else
+          rejected[#rejected + 1] = pick
+        end
+      else
+        pick.why = "medicine"
+        kept[#kept + 1] = pick
+      end
+    end
+  end
+  return out, rejected, kept
+end
+
+-- Сколько найденных вещей отряд может продать (диалог «мало вещей»): сумма по онлайн-бойцам. Решение 2026-11-14:
+-- порог min_items - по всему отряду. Цена здесь не считается - торговец ещё не выбран; порог состояния - min_condition
+function count_squad(squad)
+  local n = 0
+  for _, m in ipairs(gwd_companion_extended_common.online_members(squad)) do
+    n = n + #pick_sellable(m.npc, nil)
+  end
+  return n
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Сейв
+----------------------------------------------------------------------------------------------------------------------
+function save(m_data)
+  m_data.ledger = ledger
+end
+
+function load(m_data)
+  ledger = {}
+  if type(m_data) == "table" and type(m_data.ledger) == "table" then
+    for id, rec in pairs(m_data.ledger) do
+      if type(rec) == "table" and type(rec.items) == "table" then
+        ledger[id] = {name = rec.name, items = rec.items}
+      end
+    end
+  end
+end
+
+-- Объекты выключенного аддона пропущены: их id свободны
+function skipped(ids)
+  for id in pairs(ids) do
+    ledger[id] = nil
+  end
+end

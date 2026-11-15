@@ -1,0 +1,60 @@
+-- gwd_companion_extended_menu - пункт «Не продавать» / «Разрешить продажу» в контекстном меню предмета (правый клик в окне
+-- инвентаря). Регистрирует его register() из on_load точки входа (gwd_companion_extended_main) через API базы
+-- addons.register_item_menu (gw_item_menu.script базы; вики - lua_api.md, «Меню предмета в инвентаре»).
+--
+-- Где виден пункт: только в окне обмена с напарником (режим окна "dead_body", партнёр окна - боец отряда-напарника
+-- игрока), у предметов обеих сторон:
+--   - у вещей напарника - главное: помеченную вещь напарник не продаёт в поручении и может ею пользоваться;
+--   - у вещей игрока - чтобы пометить снаряжение до того, как отдать его напарнику (пометка держится за id предмета
+--     и переходит вместе с ним), и снять пометку с вещи, которую игрок забрал обратно.
+-- В своём инвентаре, у торговца, у трупа и ящика пункта нет: там продажей напарника ничего не управляется, а лишняя
+-- строка в меню каждого предмета мешала бы. С выключенным аддоном (опция gwd_ce_enabled) пункта тоже нет.
+-- Пометку хранит и проверяет gwd_companion_extended_common (is_kept / toggle_kept, сейв аддона).
+
+local common = gwd_companion_extended_common
+local log = common.log
+
+-- id пункта: префикс аддона обязателен (иначе предупреждение в логе)
+local MENU_ID = "gwd_companion_extended_keep"
+
+-- Окно обмена с напарником: партнёр окна - боец отряда-напарника
+local function is_companion_exchange(ctx)
+  return ctx.partner ~= nil and addons.companions.is_companion(ctx.partner)
+end
+
+-- Текст строки для этого предмета: id перевода или nil (строки нет)
+local function menu_text(ctx)
+  if not common.enabled() or not is_companion_exchange(ctx) then
+    return nil
+  end
+  -- вещь напарника: сначала вернуть пометки, которые ждут вещей после офлайн-упаковки отряда
+  if ctx.side == "partner" and ctx.owner then
+    common.kept_restore(ctx.owner)
+  end
+  if common.is_kept(ctx.id) then
+    return "st_gwd_ce_menu_unkeep"
+  end
+  return "st_gwd_ce_menu_keep"
+end
+
+-- Клик: переключить пометку (меню закрывается само, в следующий раз текст будет другим)
+local function menu_action(ctx)
+  local kept = common.toggle_kept(ctx.id)
+  log("item menu: %s (%s, %s side) - kept = %s", tostring(ctx.id), tostring(ctx.section), tostring(ctx.side),
+    tostring(kept))
+end
+
+function register()
+  -- база без API меню предмета (старая сборка GW): пункта нет, остальной аддон работает
+  if not addons.register_item_menu then
+    log("item menu: the base has no addons.register_item_menu - no menu line")
+    return
+  end
+  addons.register_item_menu({
+    id = MENU_ID,
+    text = menu_text,
+    action = menu_action,
+    -- обмен с напарником - режим "dead_body" окна (как обыск трупа и ящика; напарника отличает menu_text)
+    modes = {"dead_body"}
+  })
+end

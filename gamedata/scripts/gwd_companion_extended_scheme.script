@@ -1,0 +1,243 @@
+-- gwd_companion_extended_scheme - схема логики gwd_companion_extended_errand: командир отряда-напарника в поручении.
+--
+-- scheme_type: active_section. Регистрация - addons.register_scheme("gwd_companion_extended_errand", "gwd_companion_extended_scheme",
+-- "stalker") в on_load аддона. Секция gwd_companion_extended_errand@go лежит в логике напарника scripts\beh_companion.ltx (DLTX-патч
+-- аддона): setup_companion_logic базы всегда грузит логику из этого файла и после загрузки сейва активирует
+-- сохранённую секцию - поэтому поручение переживает сейв.
+--
+-- Цель схема берёт не из ltx, а из состояния поручения (gwd_companion_extended_errand) по отряду НПС:
+--   go_local - бег к точке у торговца: вершина в stand_dist м от торговца в сторону НПС (торговец не онлайн - центр
+--              базы). Дальше 20 м - sprint, дальше 5 м - rush, ближе - patrol; дошёл (arrive_dist) - фаза trading;
+--              путь не строится (stuck_sec без продвижения на STUCK_STEP м) - trading там, где стоит;
+--   trading  - стоит на месте лицом к торговцу (guard с look_object: своя схема, set_state не сбивает взгляд);
+--   go_exit  - бег по игровому графу к вершине базы соседней локации (game_path, выбор вершин - по маске, как у
+--              xr_reach_task); у перехода (ближе exit_reach_dist) - стоит; уход в офлайн решает поручение.
+-- Схема уступает бою, опасности и аномалиям (как axr_beh) и разговору (общие предусловия modules). Поручения у отряда
+-- нет (снято, отряд уволен) - командир возвращается в beh@base.
+
+local common = gwd_companion_extended_common
+
+-- id эвалюатора и действия в планировщике НПС (свободные: у axr_beh 188111..188120)
+errand_evid = 188450
+errand_actid = 188450
+
+local KEEP_STATE_MS = 2000      -- не менять состояние тела чаще
+local RECALC_MS = 3000          -- пересчитывать точку у торговца
+local RUN_DIST = 20             -- дальше - sprint
+local JOG_DIST = 5              -- дальше - rush
+local STUCK_STEP = 1            -- м: продвижение - расстояние до точки уменьшилось хотя бы на столько
+
+----------------------------------------------------------------------------------------------------------------------
+-- Эвалюатор: секция схемы активна
+----------------------------------------------------------------------------------------------------------------------
+class "evaluator_errand"(property_evaluator)
+function evaluator_errand:__init(storage, name)
+  super(nil, name)
+  self.st = storage
+end
+
+function evaluator_errand:evaluate()
+  return xr_logic.is_active(self.object, self.st) or false
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Действие
+----------------------------------------------------------------------------------------------------------------------
+class "action_errand"(action_base)
+function action_errand:__init(npc_name, action_name, storage)
+  super(nil, action_name)
+  self.st = storage
+end
+
+function action_errand:initialize()
+  action_base.initialize(self)
+  self.dest = nil
+  self.recalc_at = 0
+  self.keep_state_until = 0
+  self.state = nil
+  -- отсчёт «застрял» - заново: бой, разговор и прочие перерывы действия не считаются
+  self.best_dist = nil
+  self.stuck_at = nil
+  self.object:set_desired_position()
+  self.object:set_desired_direction()
+end
+
+-- Состояние тела не чаще KEEP_STATE_MS; target - {look_object = ...} или nil
+function action_errand:set_state(state, target)
+  local tg = time_global()
+  if self.state == state and tg < self.keep_state_until then
+    return
+  end
+  self.keep_state_until = tg + KEEP_STATE_MS
+  self.state = state
+  state_mgr.set_state(self.object, state, nil, nil, target)
+end
+
+-- Точка у торговца: вершина в stand_dist м от него в сторону НПС; нет торговца онлайн - центр базы
+function action_errand:pick_dest(rec)
+  local npc = self.object
+  local trader = gwd_companion_extended_errand.trader_object(rec)
+  self.look = trader
+  if trader then
+    local dir = npc:position():sub(trader:position())
+    dir.y = 0
+    if dir:magnitude() < 0.1 then
+      dir = trader:direction()
+    end
+    dir:normalize()
+    local vid = level.vertex_in_direction(trader:level_vertex_id(), dir, common.setting("stand_dist", 1.8))
+    if not (isValidVertex(vid) and npc:accessible(vid)) then
+      vid = trader:level_vertex_id()
+    end
+    return vid
+  end
+  local se_base = alife_object(rec.base_id)
+  return se_base and se_base.m_level_vertex_id
+end
+
+function action_errand:go_local(rec, squad)
+  local npc = self.object
+  local tg = time_global()
+  if not self.dest or tg >= self.recalc_at then
+    self.recalc_at = tg + RECALC_MS
+    self.dest = self:pick_dest(rec)
+  end
+  if not isValidVertex(self.dest) then
+    self:set_state("guard")
+    return
+  end
+  npc:set_path_type(game_object.level_path)
+  local vid = utils.send_to_nearest_accessible_vertex(npc, self.dest, "gwd_companion_extended_scheme")
+  local dist = utils.level_vertex_position(vid):distance_to(npc:position())
+  if dist <= common.setting("arrive_dist", 2.5) then
+    gwd_companion_extended_errand.on_arrived(squad.id)
+    return
+  end
+  -- путь к точке не строится (другой остров AI-сетки, рестриктор, торговец за стойкой): без этого поручение висело бы
+  -- в go_local до отмены игроком
+  if not self.best_dist or dist < self.best_dist - STUCK_STEP then
+    self.best_dist = dist
+    -- stuck_sec (settings.ltx) реальных секунд без продвижения - «дошёл» (торгует оттуда, где стоит)
+    self.stuck_at = tg + common.setting("stuck_sec", 30) * 1000
+  elseif tg >= self.stuck_at then
+    common.log("scheme: %s makes no way to the trader (%s m left) - trades from here", npc:name(),
+      string.format("%.1f", dist))
+    gwd_companion_extended_errand.on_arrived(squad.id)
+    return
+  end
+  if dist > RUN_DIST then
+    self:set_state("sprint")
+  elseif dist > JOG_DIST then
+    self:set_state("rush")
+  else
+    self:set_state("patrol")
+  end
+end
+
+function action_errand:trading(rec)
+  local npc = self.object
+  npc:set_path_type(game_object.level_path)
+  utils.send_to_nearest_accessible_vertex(npc, npc:level_vertex_id(), "gwd_companion_extended_scheme")
+  local trader = gwd_companion_extended_errand.trader_object(rec)
+  if trader ~= self.look then
+    self.look = trader
+    self.state = nil
+  end
+  self:set_state("guard", trader and {look_object = trader} or nil)
+end
+
+function action_errand:go_exit(rec)
+  local npc = self.object
+  -- У перехода - стоять (путь по уровню на свою вершину), уход отряда решает поручение (step, раз в poll_ms). Игровой
+  -- путь дальше привёл бы командира к вершине другого уровня, и движок телепортировал бы его туда одного
+  -- (CMovementManager::teleport): без отряда и мимо продажи
+  if gwd_companion_extended_errand.at_exit(rec, npc) then
+    npc:set_path_type(game_object.level_path)
+    utils.send_to_nearest_accessible_vertex(npc, npc:level_vertex_id(), "gwd_companion_extended_scheme")
+    self:set_state("guard")
+    return
+  end
+  local se_base = alife_object(rec.base_id)
+  if not se_base then
+    self:set_state("guard")
+    return
+  end
+  -- Выбор вершин игрового пути - по маске (как xr_reach_task и CStalkerActionSmartTerrain движка). По умолчанию у
+  -- сталкера случайное ветвление (game_location_selector_inline.h): при каждой потере актуальности пути движок
+  -- заменяет цель пути случайной соседней вершиной графа, а set_dest_game_vertex_id в следующем execute возвращает
+  -- цель базы и снова сбрасывает актуальность. Командир каждый тик бежал к новой случайной соседней вершине - дёргался
+  -- на месте (лог 2026-11-14: за 75 с поручения отряд продвинулся к переходу на ~30 м). Обратно - в finalize
+  npc:set_movement_selection_type(game_object.alifeMovementTypeMask)
+  npc:set_path_type(game_object.game_path)
+  npc:set_dest_game_vertex_id(se_base.m_game_vertex_id)
+  self:set_state("sprint")
+end
+
+function action_errand:execute()
+  action_base.execute(self)
+  local npc = self.object
+  local rec, squad = gwd_companion_extended_errand.of_npc(npc)
+  if not (rec and squad and squad:commander_id() == npc:id() and gwd_companion_extended_errand.ONLINE_PHASES[rec.phase]) then
+    -- поручения у отряда нет (снято, отряд уволен, НПС больше не командир): назад в логику напарника. До загрузки
+    -- состояния аддона (is_ready) - ждать: запись может ещё не прочитаться
+    if gwd_companion_extended_errand.is_ready() and not self.released then
+      self.released = true
+      local st = db.storage[npc:id()]
+      if st and st.ini and st.ini:section_exist(gwd_companion_extended_errand.BASE_SECTION) then
+        common.log("scheme: %s has no errand - back to %s", npc:name(), gwd_companion_extended_errand.BASE_SECTION)
+        xr_logic.switch_to_section(npc, st.ini, gwd_companion_extended_errand.BASE_SECTION)
+        return
+      end
+    end
+    self:set_state("guard")
+    return
+  end
+  self.released = nil
+  if rec.phase == "go_local" then
+    self:go_local(rec, squad)
+  elseif rec.phase == "trading" then
+    self:trading(rec)
+  else
+    self:go_exit(rec)
+  end
+end
+
+function action_errand:finalize()
+  -- go_exit ставит путь по игровому графу и выбор вершин по маске: следующей схеме (бой, beh@base) - обычный путь по
+  -- уровню и выбор вершин движка по умолчанию (случайное ветвление, как в finalize xr_reach_task)
+  self.object:set_path_type(game_object.level_path)
+  self.object:set_movement_selection_type(game_object.alifeMovementTypeRandom)
+  action_base.finalize(self)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Схема
+----------------------------------------------------------------------------------------------------------------------
+function set_scheme(npc, ini, scheme, section, gulag_name)
+  local st = xr_logic.assign_storage_and_bind(npc, ini, scheme, section)
+  st.logic = xr_logic.cfg_get_switch_conditions(ini, section, npc)
+end
+
+function add_to_binder(npc, ini, scheme, section, storage)
+  local manager = npc:motivation_action_manager()
+  local wp = world_property
+  manager:add_evaluator(errand_evid, evaluator_errand(storage, "evaluator_gwd_companion_extended_errand"))
+
+  local action = action_errand(npc, "action_gwd_companion_extended_errand", storage)
+  action:add_precondition(wp(stalker_ids.property_alive, true))
+  action:add_precondition(wp(stalker_ids.property_enemy, false))
+  action:add_precondition(wp(stalker_ids.property_danger, false))
+  action:add_precondition(wp(stalker_ids.property_anomaly, false))
+  action:add_precondition(wp(errand_evid, true))
+  modules.add_common_precondition(scheme, action)
+  action:add_effect(wp(errand_evid, false))
+  action:add_effect(wp(xr_evaluators_id.state_mgr + 4, false))
+  manager:add_action(errand_actid, action)
+  xr_logic.subscribe_action_for_events(npc, storage, action)
+
+  action = manager:action(xr_actions_id.alife)
+  action:add_precondition(wp(errand_evid, false))
+
+  action = manager:action(xr_actions_id.state_mgr + 2)
+  action:add_precondition(wp(errand_evid, false))
+end

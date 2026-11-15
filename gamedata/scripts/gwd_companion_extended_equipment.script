@@ -1,0 +1,523 @@
+-- gwd_companion_extended_equipment - снаряжение напарника: окно обмена «Давай переложим вещи» показывает в слотах и на
+-- поясе вещи напарника, игрок переодевает и вооружает его (plans/addon_companion_extended/npc_equipment.md, этап 3).
+--
+-- Не точка входа: подписки ставит gwd_companion_extended_main. Здесь:
+--   - флаг движка npc:set_equipment_editable(true) бойцам отрядов-напарников (слоты костюма и ПДА, пояс, раскладка после
+--     загрузки, предпочтение оружия из слотов); ставится при выходе НПС в онлайн (npc_on_net_spawn приходит раньше, чем
+--     движок раскладывает вещи по слотам) и перед окном обмена, снимается, когда боец больше не напарник;
+--   - правила переноса в окне (actor_menu_partner_equipment_before_move): непередаваемое у напарника не забирается,
+--     предметы заданий ему не отдаются;
+--   - модель по костюму (actor_menu_partner_equipment_changed, слот 7): npc:set_visual, родная модель - в сейве аддона;
+--   - пояс напарника (npc_on_before_hit): защита артефактов и бронепластин, износ пластин - как у игрока.
+-- Без движка с этой правкой (нет npc.set_equipment_editable / ActorMenu.set_partner_equipment) окно обмена работает
+-- по-старому, пояса у напарника нет, всё здесь молчит.
+
+local common = gwd_companion_extended_common
+local log = common.log
+
+-- Слот костюма движка (OUTFIT_SLOT; npc:item_in_slot(7))
+OUTFIT_SLOT = 7
+-- Как часто (мс реального времени) проверять, что боец с флагом всё ещё напарник
+FLAG_CHECK_MS = 5000
+-- Через сколько мс после выхода в онлайн вернуть модель костюма (вещи к этому времени разложены по слотам)
+VISUAL_DELAY_MS = 1000
+-- Приоритет подписки на npc_on_before_hit: после обработчиков аддонов (0), до резистов напарников базы
+-- (axr_companions, -100) - формула в on_before_hit
+HIT_PRIORITY = -50
+-- Сила хита, ниже которой пояс её не опускает: 0 в npc_on_before_hit отменяет хит целиком (без колбэков хита - НПС не
+-- узнал бы, что в него стреляют), а игрок с поглощённым хитом всё равно «получает» хит силой 0
+HIT_FLOOR = 0.0001
+-- Секция износа бронепластин: [секция пластины] = износ за пулевой хит (settings.ltx; как plastin_degradation базы)
+PLATE_WEAR_SECTION = "gwd_ce_plate_wear"
+
+-- Бойцы, которым аддон поставил флаг: [id] = true (рантайм: флаг движка не сохраняется)
+local editable = {}
+local last_flag_check = nil
+-- Модели переодетых бойцов: [id НПС] = {native = модель до первой смены, outfit = модель костюма}. В сейве аддона:
+-- движок «родную» модель не помнит, а модель костюма сам пишет в серверный объект
+visuals = {}
+-- Бойцы, которым после выхода в онлайн вернуть модель: [id] = time_global() выхода (рантайм)
+local pending_visual = {}
+local warned_visual = false
+-- Оружие, о котором боец уже сказал «нет патронов»: [id вещи] = true (рантайм, одно сообщение на ствол за сессию)
+local warned_ammo = {}
+-- Временная подмена оружия (решение разработчика 2026-11-15): в бою, когда у стволов слотов 2 / 3 нет патронов, движок
+-- кладёт в слот заряженный ствол из рюкзака и помнит вынутый (npc:equipment_swapped(слот)); вынутый вернётся в слот,
+-- когда к нему будут патроны или бой кончится (30 с без врага). Память движка - только рантайм (как флаг), поэтому
+-- аддон хранит её в своём сейве по id вещей: [id НПС] = {[2] = id ствола, [3] = id ствола}, обновляет при сохранении
+-- (онлайн-бойцы с флагом; у офлайн-бойцов - последняя известная) и отдаёт движку при выходе бойца в онлайн
+swaps = {}
+
+----------------------------------------------------------------------------------------------------------------------
+-- Флаг движка
+----------------------------------------------------------------------------------------------------------------------
+-- Движок умеет режим снаряжения в окне обмена
+function engine_ready()
+  return ActorMenu ~= nil and ActorMenu.set_partner_equipment ~= nil
+end
+
+-- Боец, снаряжение которого настраивает игрок: живой напарник, не квестовый (npcx_beh_cannot_dismiss) и не
+-- сопровождаемый заложник - те же правила, что у диалогов аддона (gwd_companion_extended_dialogs.can_ask), кроме
+-- поручения: в поручении снаряжение не меняется, но и не сбрасывается
+function eligible(npc)
+  if not (npc and npc:alive() and npc:has_info("npcx_is_companion")) then
+    return false
+  end
+  if npc:has_info("npcx_beh_cannot_dismiss") then
+    return false
+  end
+  local squad = get_object_squad(npc)
+  local hostages = xrs_kill_wounded and xrs_kill_wounded.hostage_list
+  if squad and hostages and hostages[squad:commander_id()] then
+    return false
+  end
+  return true
+end
+
+-- Поставить флаг бойцу. false - движок без флага
+function set_editable(npc)
+  if not npc.set_equipment_editable then
+    return false
+  end
+  if not npc:equipment_editable() then
+    npc:set_equipment_editable(true)
+    log("equipment: %s - the player sets up the equipment", npc:name())
+  end
+  editable[npc:id()] = true
+  return true
+end
+
+-- Флаг стоит (поставил аддон)
+function is_editable(npc)
+  return npc ~= nil and editable[npc:id()] == true
+end
+
+-- Снять флаг: боец уволен, стал квестовым или заложником. Вещи пояса движок кладёт в рюкзак; костюм остаётся в слоте до
+-- загрузки (после неё - в рюкзаке), модель не трогается
+local function drop_editable(npc, why)
+  editable[npc:id()] = nil
+  swaps[npc:id()] = nil
+  if npc.set_equipment_editable and npc:equipment_editable() then
+    npc:set_equipment_editable(false)
+    log("equipment: %s - the flag is off (%s)", npc:name(), why)
+  end
+end
+
+-- Перед окном обмена «Давай переложим вещи»: флаг бойцу. true - окно откроется в режиме снаряжения (вызывающий зовёт
+-- ActorMenu.set_partner_equipment после HideActorMenu и прямо перед npc:use)
+function prepare_exchange(npc)
+  if not engine_ready() or not eligible(npc) then
+    return false
+  end
+  return set_editable(npc)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Модель по костюму
+----------------------------------------------------------------------------------------------------------------------
+local function same_visual(a, b)
+  return a ~= nil and b ~= nil and string.lower(a) == string.lower(b)
+end
+
+-- Сменить модель живого бойца. Движок пишет её в серверный объект: она переживает сейв и офлайн
+local function set_model(npc, visual)
+  if not visual then
+    return false
+  end
+  if not npc.set_visual then
+    if not warned_visual then
+      warned_visual = true
+      log("equipment: the engine has no npc:set_visual - the model is not changed")
+    end
+    return false
+  end
+  if same_visual(npc:get_visual_name(), visual) then
+    return true
+  end
+  local ok = npc:set_visual(visual)
+  log("equipment: %s - the model %s (%s)", npc:name(), visual, ok and "set" or "refused")
+  return ok
+end
+
+-- В слоте костюма теперь item (nil - костюм сняли): модель костюма (ключ npc_visual, utils.get_outfit_npc_visual) или
+-- родная - костюм без своей модели или снят
+function outfit_changed(npc, item)
+  local id = npc:id()
+  local rec = visuals[id]
+  local target = item and utils.get_outfit_npc_visual(item:section())
+  if target then
+    if not npc.set_visual then
+      set_model(npc, target)
+      return
+    end
+    if not rec then
+      rec = {native = npc:get_visual_name()}
+      visuals[id] = rec
+    end
+    rec.outfit = target
+    set_model(npc, target)
+  elseif rec then
+    set_model(npc, rec.native)
+    visuals[id] = nil
+  end
+end
+
+-- После выхода в онлайн: модель костюма, если её перекрыл xr_motivator (m_data.visual или set_visual секции НПС на
+-- каждом net_spawn), или родная, если костюма в слоте больше нет
+local function restore_visual(npc)
+  local rec = visuals[npc:id()]
+  if not rec then
+    return
+  end
+  local outfit = npc:item_in_slot(OUTFIT_SLOT)
+  local target = outfit and utils.get_outfit_npc_visual(outfit:section())
+  if target then
+    rec.outfit = target
+    set_model(npc, target)
+  else
+    log("equipment: %s has no outfit in the slot after the spawn - the own model", npc:name())
+    set_model(npc, rec.native)
+    visuals[npc:id()] = nil
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- События
+----------------------------------------------------------------------------------------------------------------------
+-- Память подмены оружия из сейва - движку (флаг уже стоит). Вещи бойца в этот момент ещё не разложены: движок проверяет
+-- id лениво, при выборе оружия (нет вещи у бойца или она снова в слоте - запись снимается)
+local function restore_swaps(npc)
+  local rec = swaps[npc:id()]
+  if not (rec and npc.set_equipment_swapped) then
+    return
+  end
+  for slot, item_id in pairs(rec) do
+    npc:set_equipment_swapped(slot, item_id)
+    log("equipment: %s - the weapon %s swapped out of the slot %s (from the save)", npc:name(), tostring(item_id),
+      tostring(slot))
+  end
+end
+
+-- Прочитать память подмены у онлайн-бойцов с флагом (перед сохранением)
+local function read_swaps()
+  for id in pairs(editable) do
+    local st = db.storage[id]
+    local npc = st and st.object
+    if npc and npc.equipment_swapped then
+      local rec = nil
+      for slot = 2, 3 do
+        local item_id = npc:equipment_swapped(slot)
+        if item_id and item_id >= 0 then
+          rec = rec or {}
+          rec[slot] = item_id
+        end
+      end
+      swaps[id] = rec
+    end
+  end
+end
+
+-- npc_on_net_spawn: флаг (до раскладки вещей), память подмены оружия, модель позже (tick)
+function on_npc_spawn(npc)
+  if not npc then
+    return
+  end
+  if eligible(npc) and set_editable(npc) then
+    restore_swaps(npc)
+  end
+  if visuals[npc:id()] then
+    pending_visual[npc:id()] = time_global()
+  end
+end
+
+-- Апдейт аддона: отложенные модели, проверка флагов
+function tick()
+  local tg = time_global()
+  for id, at in pairs(pending_visual) do
+    if tg < at or tg - at >= VISUAL_DELAY_MS then
+      pending_visual[id] = nil
+      local st = db.storage[id]
+      local npc = st and st.object
+      if npc and npc:alive() then
+        restore_visual(npc)
+      end
+    end
+  end
+  if last_flag_check and tg >= last_flag_check and tg - last_flag_check < FLAG_CHECK_MS then
+    return
+  end
+  last_flag_check = tg
+  for id in pairs(editable) do
+    local st = db.storage[id]
+    local npc = st and st.object
+    if not (npc and npc:alive()) then
+      -- офлайн или погиб: флаг поставит заново выход в онлайн
+      editable[id] = nil
+    elseif not eligible(npc) then
+      drop_editable(npc, "not a companion of the exchange any more")
+    end
+  end
+end
+
+-- Боец погиб: его модель больше не нужна
+function on_npc_death(se_npc)
+  if se_npc then
+    swaps[se_npc.id] = nil
+    editable[se_npc.id] = nil
+    pending_visual[se_npc.id] = nil
+    visuals[se_npc.id] = nil
+  end
+end
+
+-- Предмет задания (базы или аддонов): у игрока его ждёт задание
+local function task_item(section)
+  local ini = system_ini()
+  return ini:r_bool_ex(section, "quest_item", false) == true or ini:r_bool_ex(section, "gw_task_item", false) == true
+end
+
+-- actor_menu_partner_equipment_before_move(npc, item, to_npc, place, slot, flags): только в обмене этой ветки. У
+-- напарника не забирается то, что база считает непередаваемым (can_trade = false, quest_item, gw_task_item - те же
+-- вещи, что фильтр рюкзака item_available_hook прячет, только в слотах и на поясе); напарнику не отдаются предметы
+-- заданий (quest_item движок не отдаёт сам, gw_task_item - аддон)
+function before_move(npc, item, to_npc, place, slot, flags)
+  if not (flags and flags.ret_value ~= false and item) then
+    return
+  end
+  if not gwd_companion_extended_dialogs.exchange_with(npc) then
+    return
+  end
+  local sec = item:section()
+  if to_npc then
+    if task_item(sec) then
+      flags.ret_value = false
+      log("equipment: %s is a task item - not given to %s", sec, npc:name())
+    end
+  elseif gwd_companion_extended_loot.blocked_section(sec) then
+    flags.ret_value = false
+    log("equipment: %s of %s may not be taken (can_trade / quest_item / gw_task_item)", sec, npc:name())
+  end
+end
+
+-- Ствол в слоте 2 / 3 без патронов (ни в магазине, ни в инвентаре бойца): боец один раз говорит об этом игроку. Движок
+-- (ai_stalker_fire.cpp) воюет оружием из слотов; стрелять нечем - берёт заряженное из рюкзака, но только в свободный
+-- слот: выданный игроком ствол из слота не выкидывается. Оба слота заняты пустыми стволами - боец без огнестрела
+local function check_ammo(npc, item)
+  if not (item and gwd_companion_extended_loot.is_firearm(item)) or warned_ammo[item:id()] then
+    return
+  end
+  if item:get_ammo_total() > 0 then
+    return
+  end
+  warned_ammo[item:id()] = true
+  local sec = item:section()
+  local name = game.translate_string(system_ini():r_string_ex(sec, "inv_name") or sec)
+  log("equipment: %s has no ammo for %s", npc:name(), sec)
+  utils.news_params(npc:character_name(), common.text("st_gwd_ce_no_ammo", name), npc:character_icon(), 0,
+    common.setting("news_showtime_ms", 10000))
+end
+
+-- actor_menu_partner_equipment_changed(npc, place, slot, item, old_id), боец с флагом: слот костюма - модель, слоты
+-- оружия 2 / 3 - подсказка «нет патронов»
+function equipment_changed(npc, place, slot, item, old_id)
+  if place ~= "slot" or not (npc and npc:alive() and is_editable(npc)) then
+    return
+  end
+  if slot == 2 or slot == 3 then
+    check_ammo(npc, item)
+    return
+  end
+  if slot ~= OUTFIT_SLOT then
+    return
+  end
+  log("equipment: the outfit of %s: %s (was %s)", npc:name(), item and item:section() or "none", tostring(old_id))
+  outfit_changed(npc, item)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Пояс напарника: защита артефактов и бронепластин, износ пластин
+----------------------------------------------------------------------------------------------------------------------
+-- Имя иммунитета секции hit_absorbation_sect -> типы хита (как таблица hit_immunities движка, hit_immunity.cpp:
+-- burn_immunity действует и на light_burn). Собирается при первом хите: класс hit Lua есть только в игре
+local immunity_types = nil
+
+local function immunity_map()
+  if immunity_types == nil then
+    immunity_types = {
+      burn_immunity = {hit.burn, hit.light_burn},
+      strike_immunity = {hit.strike},
+      shock_immunity = {hit.shock},
+      wound_immunity = {hit.wound},
+      radiation_immunity = {hit.radiation},
+      telepatic_immunity = {hit.telepatic},
+      chemical_burn_immunity = {hit.chemical_burn},
+      explosion_immunity = {hit.explosion},
+      fire_wound_immunity = {hit.fire_wound},
+      physic_strike_wound_immunity = {hit.physic_strike}
+    }
+  end
+  return immunity_types
+end
+
+-- Защита предмета пояса: {[тип хита] = сколько силы он снимает} или false (нет hit_absorbation_sect или всё 0)
+local absorb_cache = {}
+
+function absorption(section)
+  local a = absorb_cache[section]
+  if a ~= nil then
+    return a
+  end
+  local ini = system_ini()
+  local sect = ini:r_string_ex(section, "hit_absorbation_sect")
+  a = false
+  if sect and ini:section_exist(sect) then
+    local t = {}
+    for key, types in pairs(immunity_map()) do
+      local v = ini:r_float_ex(sect, key)
+      if v and v ~= 0 then
+        for _, hit_type in ipairs(types) do
+          t[hit_type] = (t[hit_type] or 0) + v
+        end
+      end
+    end
+    if next(t) ~= nil then
+      a = t
+    end
+  end
+  absorb_cache[section] = a
+  return a
+end
+
+-- Износ пластины за пулевой хит (settings.ltx, [gwd_ce_plate_wear]) или nil - не бронепластина
+local wear_cache = {}
+
+function plate_wear(section)
+  local w = wear_cache[section]
+  if w == nil then
+    w = system_ini():r_float_ex(PLATE_WEAR_SECTION, section) or false
+    wear_cache[section] = w
+  end
+  return w or nil
+end
+
+-- Вещи на поясе бойца (массив) или nil - пояс пуст
+function belt_items(npc)
+  if npc:belt_count() == 0 then
+    return nil
+  end
+  local out = {}
+  npc:iterate_inventory(function(owner, item)
+    if npc:is_on_belt(item) then
+      out[#out + 1] = item
+    end
+  end, npc)
+  return #out > 0 and out or nil
+end
+
+-- Пластина изношена пулей (как plastin_degradation.actor_on_before_hit у игрока): минус износ, 0 - пластина разрушена
+local function wear_plate(npc, item)
+  local sec = item:section()
+  local cond = math.max(item:condition() - plate_wear(sec), 0)
+  item:set_condition(cond)
+  if cond > 0 then
+    return
+  end
+  local se = alife_object(item:id())
+  if se then
+    alife_release(se, true)
+  end
+  local name = game.translate_string(system_ini():r_string_ex(sec, "inv_name") or sec)
+  log("equipment: the plate %s of %s is destroyed", sec, npc:name())
+  utils.news_params(npc:character_name(), common.text("st_gwd_ce_plate_destroyed", name), npc:character_icon(), 0,
+    common.setting("news_showtime_ms", 10000))
+end
+
+-- npc_on_before_hit(npc, power, dir, who, bone, hit_type, impulse, flags), бойцы с флагом аддона. Как у игрока
+-- (CActor::HitArtefactsOnBelt): каждый предмет пояса с hit_absorbation_sect снимает с силы хита свою защиту этого типа
+-- (вычитание, сумма по поясу), бронепластина - то же для пуль (fire_wound_immunity) плюс износ случайной пластины.
+-- Порядок: обработчики аддонов (приоритет 0) -> пояс (-50): P = max(P - сумма, HIT_FLOOR) -> резист напарников базы
+-- (-100): P * (1 - резист) -> движок: иммунитет ранга, броня костей модели, костюм в слоте, иммунитеты НПС.
+-- Хит уже отменён (false) - ничего не делается, пластина не изнашивается
+function on_before_hit(npc, power, dir, who, bone, hit_type, impulse, flags)
+  if not (flags and type(flags.ret_value) == "number" and flags.ret_value > 0 and npc and editable[npc:id()]) then
+    return
+  end
+  local items = belt_items(npc)
+  if not items then
+    return
+  end
+  local sum = 0
+  local plates = {}
+  local fire = hit_type == hit.fire_wound
+  for _, item in ipairs(items) do
+    local a = absorption(item:section())
+    if a and a[hit_type] then
+      sum = sum + a[hit_type]
+    end
+    if fire and plate_wear(item:section()) then
+      plates[#plates + 1] = item
+    end
+  end
+  if sum > 0 then
+    local before = flags.ret_value
+    flags.ret_value = math.max(before - sum, HIT_FLOOR)
+    log("equipment: the belt of %s: hit type %s, power %s -> %s", npc:name(), tostring(hit_type), tostring(before),
+      tostring(flags.ret_value))
+  end
+  if #plates > 0 then
+    wear_plate(npc, plates[math.random(1, #plates)])
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Сейв
+----------------------------------------------------------------------------------------------------------------------
+function save(d)
+  d.visuals = visuals
+  read_swaps()
+  d.swaps = swaps
+end
+
+function load(d)
+  swaps = {}
+  if type(d) == "table" and type(d.swaps) == "table" then
+    for id, rec in pairs(d.swaps) do
+      if type(rec) == "table" then
+        local r = nil
+        for slot, item_id in pairs(rec) do
+          if (slot == 2 or slot == 3) and type(item_id) == "number" then
+            r = r or {}
+            r[slot] = item_id
+          end
+        end
+        swaps[id] = r
+      end
+    end
+  end
+  visuals = {}
+  if type(d) == "table" and type(d.visuals) == "table" then
+    for id, rec in pairs(d.visuals) do
+      if type(rec) == "table" and type(rec.native) == "string" then
+        visuals[id] = {native = rec.native, outfit = rec.outfit}
+      end
+    end
+  end
+  -- бойцы, вышедшие в онлайн раньше загрузки сейва аддона (порядок событий не гарантирован): подмена и модель - сейчас
+  for id in pairs(editable) do
+    local st = db.storage[id]
+    local npc = st and st.object
+    if npc then
+      restore_swaps(npc)
+      if visuals[id] then
+        pending_visual[id] = time_global()
+      end
+    end
+  end
+end
+
+-- Объекты выключенного аддона пропущены: их id свободны
+function skipped(ids)
+  for id in pairs(ids) do
+    visuals[id] = nil
+    swaps[id] = nil
+  end
+end

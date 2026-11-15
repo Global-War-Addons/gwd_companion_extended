@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- XMLOverride-патч gameplay\info_portions.xml аддона gwd_companion_extended: диалоги аддона - в инфопоршень
+     global_dialogs (его диалоги доступны с любым собеседником, кому показывать - решают их предусловия). Игрок
+     получает инфопоршень при первом обновлении; список его диалогов читается при каждом разговоре - работает и в
+     старых сейвах. -->
+<game_information_portions>
+  <info_portion id="global_dialogs">
+    <dialog override="add">gwd_ce_sell_loot</dialog>
+    <dialog override="add">gwd_ce_errand_status</dialog>
+    <dialog override="add">gwd_ce_exchange</dialog>
+  </info_portion>
+</game_information_portions>

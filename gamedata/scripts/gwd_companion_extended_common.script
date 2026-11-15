@@ -1,0 +1,454 @@
+-- gwd_companion_extended_common - общие помощники аддона gwd_companion_extended («Расширенные компаньоны»).
+--
+-- Не точка входа и не квест: своего состояния и подписок нет. Здесь:
+--   - лог с префиксом [addon:gwd_companion_extended];
+--   - настройки из settings.ltx ([gwd_ce_settings], подключается DLTX-патчем system.ltx) и опции окна настроек;
+--   - время в таблицах (utils.CTime_to_table) - так оно лежит и в памяти, и в сейве;
+--   - уровни, базы и названия для реплик;
+--   - отряд НПС, онлайн-бойцы отряда.
+-- Остальные модули берут функции отсюда в локальные имена при своей загрузке.
+
+ADDON_ID = "gwd_companion_extended"
+
+-- Вкладка настроек аддона и её опции (значения - в axr_options.ltx, секция [gwd_companion_extended])
+OPT_TAB = "gwd_companion_extended"
+OPT_ENABLED = "gwd_ce_enabled"       -- аддон включён: диалог виден, новые поручения можно давать
+OPT_WAIT_SPOT = "gwd_ce_wait_spot"   -- метка ждущего напарника на карте ПДА
+
+-- Секция настроек в system.ltx (configs\gwd_companion_extended\settings.ltx)
+SETTINGS_SECTION = "gwd_ce_settings"
+
+----------------------------------------------------------------------------------------------------------------------
+-- Лог
+----------------------------------------------------------------------------------------------------------------------
+-- utils.debug: строки видны с -logs или -dbgdev
+function log(fmt, ...)
+  utils.debug("[addon:" .. ADDON_ID .. "] " .. fmt, ...)
+end
+
+-- utils.warn: то, что не должно случаться (нет секции, не нашли объект) - видно всегда
+function warn(fmt, ...)
+  utils.warn("[addon:" .. ADDON_ID .. "] " .. fmt, ...)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Настройки и опции
+----------------------------------------------------------------------------------------------------------------------
+-- Число из [gwd_ce_settings]; нет строки - умолчание из кода (такое же, как в settings.ltx)
+function setting(key, def)
+  local v = system_ini():r_float_ex(SETTINGS_SECTION, key)
+  if v == nil then
+    return def
+  end
+  return v
+end
+
+-- Строка из [gwd_ce_settings]
+function setting_string(key, def)
+  return system_ini():r_string_ex(SETTINGS_SECTION, key) or def
+end
+
+-- true / false из [gwd_ce_settings]
+function setting_bool(key, def)
+  local v = system_ini():r_bool_ex(SETTINGS_SECTION, key, def)
+  if v == nil then
+    return def
+  end
+  return v
+end
+
+-- Значение опции окна настроек; опция не зарегистрирована (старое состояние) - умолчание
+local function option(id, def)
+  local v = addons.options.get(OPT_TAB .. ":" .. id)
+  if v == nil then
+    return def
+  end
+  return v
+end
+
+-- Аддон включён (опция «Напарник продаёт найденное»)
+function enabled()
+  return option(OPT_ENABLED, true) == true
+end
+
+-- Ставить метку ждущего напарника на карту ПДА
+function wait_spot_enabled()
+  return option(OPT_WAIT_SPOT, true) == true
+end
+
+-- Доля НПС и её границы (В1: только settings.ltx)
+function npc_share()
+  return clamp01(setting("npc_share", 0.30))
+end
+
+function haggle_share(share)
+  local max_share = clamp01(setting("haggle_max_share", 0.60))
+  local new_share = share + setting("haggle_bonus", 0.15)
+  if new_share > max_share then
+    new_share = max_share
+  end
+  return new_share
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Числа
+----------------------------------------------------------------------------------------------------------------------
+function clamp(v, lo, hi)
+  if v < lo then
+    return lo
+  end
+  if v > hi then
+    return hi
+  end
+  return v
+end
+
+function clamp01(v)
+  return clamp(tonumber(v) or 0, 0, 1)
+end
+
+-- Процент для реплик: 0.3 -> 30
+function percent(share)
+  return math.floor(share * 100 + 0.5)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Время: таблицы utils.CTime_to_table
+----------------------------------------------------------------------------------------------------------------------
+function now_table()
+  return utils.CTime_to_table(game.get_game_time())
+end
+
+-- Игровых секунд с момента t (таблица); nil - времени нет
+function seconds_since(t)
+  if type(t) ~= "table" then
+    return nil
+  end
+  return game.get_game_time():diffSec(utils.CTime_from_table(t))
+end
+
+-- С момента t (таблица) прошло не меньше sec игровых секунд. Сроки хранятся парой «начало + длительность»: так не
+-- нужна арифметика дат CTime, а в сейве лежит только таблица начала
+function elapsed(t, sec)
+  local s = seconds_since(t)
+  return s ~= nil and s >= (sec or 0)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Уровни, базы, названия
+----------------------------------------------------------------------------------------------------------------------
+-- Уровень серверного объекта по вершине игрового графа
+function level_of(se_obj)
+  if not se_obj then
+    return nil
+  end
+  return game_graph():vertex(se_obj.m_game_vertex_id):level_id()
+end
+
+-- Уровень игрока
+function actor_level()
+  local sim = alife()
+  local se_actor = sim and sim:actor()
+  return se_actor and level_of(se_actor)
+end
+
+-- Позиция серверного объекта на глобальной карте (x, z); nil - нет смещения уровня
+function global_xz(se_obj)
+  local off = se_obj and sim_tables.level_offsets[level_of(se_obj)]
+  if not off then
+    return nil
+  end
+  return se_obj.position.x + off[1], se_obj.position.z + off[3]
+end
+
+-- Сколько переходов между уровнями (0 - тот же уровень); не дальше max_depth колец, иначе nil
+function level_rings(from, to, max_depth)
+  if from == nil or to == nil then
+    return nil
+  end
+  local _, depth = utils.nearest_level(from, function(id)
+    return id == to
+  end, max_depth)
+  return depth
+end
+
+-- Владелец смарта и известен ли он (как gwd_quests_common.base_owner)
+function base_owner(id)
+  if sim_smart.get_smart_owner_state then
+    return sim_smart.get_smart_owner_state(id)
+  end
+  return sim_smart.get_smart_owner(id), true
+end
+
+-- Название базы для игрока; «?» - нет смарта
+function base_title(id)
+  local title = id and utils.smart_title_by_id(id)
+  return (title and title ~= "") and title or "?"
+end
+
+-- Название локации: имя уровня - это и id строки с переводом
+function level_title(level_id)
+  local sim = alife()
+  local name = level_id and sim and sim:level_name(level_id)
+  return name and game.translate_string(name) or "?"
+end
+
+-- Название группировки для игрока
+function faction_title(faction)
+  return faction and ui_mm_faction_editor.GetName(faction) or "?"
+end
+
+-- Строка перевода с подстановками (%s, %d)
+function text(id, ...)
+  local s = game.translate_string(id)
+  if select("#", ...) > 0 then
+    return string.format(s, ...)
+  end
+  return s
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Группировки
+----------------------------------------------------------------------------------------------------------------------
+-- Группировка торговца годится (В2): группировка игрока или дружественная ей
+function friendly_faction(faction)
+  local actor_faction = utils.actor_base_faction()
+  if faction == nil or actor_faction == nil then
+    return false
+  end
+  return faction == actor_faction or game_relations.is_factions_friends(faction, actor_faction) == true
+end
+
+-- Группировка - мутанты
+function is_monster_faction(faction)
+  return faction ~= nil and is_squad_monster[faction] == true
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Отряд
+----------------------------------------------------------------------------------------------------------------------
+-- Отряд-напарник НПС (серверный объект) или nil: НПС не в отряде или отряд не напарник. Значение в
+-- companion_squads - объект отряда или false (отряд из сейва, ещё не зарегистрирован: axr_companions.load_state);
+-- напарник - любой ключ (~= nil), как axr_companions.is_companion_id
+function companion_squad_of(npc)
+  local squad = npc and get_object_squad(npc)
+  if not (squad and axr_companions.companion_squads[squad.id] ~= nil) then
+    return nil
+  end
+  return squad
+end
+
+-- Онлайн-объекты живых бойцов отряда: массив {id = , npc = }
+function online_members(squad)
+  local out = {}
+  if not (squad and squad.squad_members) then
+    return out
+  end
+  for k in squad:squad_members() do
+    local st = k.id and db.storage[k.id]
+    local npc = st and st.object
+    if npc and npc:alive() then
+      out[#out + 1] = {id = k.id, npc = npc}
+    end
+  end
+  return out
+end
+
+-- id бойцов отряда (онлайн и офлайн): {[id] = true}
+function member_ids(squad)
+  local out = {}
+  if not (squad and squad.squad_members) then
+    return out
+  end
+  for k in squad:squad_members() do
+    if k.id then
+      out[k.id] = true
+    end
+  end
+  return out
+end
+
+-- Онлайн-объект командира отряда или nil
+function commander_object(squad)
+  local id = squad and squad:commander_id()
+  local st = id and db.storage[id]
+  return st and st.object or nil
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Пометка «Не продавать» (пункт контекстного меню инвентаря; меню регистрирует API контекстного меню, оно зовёт
+-- is_kept / set_kept / toggle_kept). Помеченный предмет напарник не продаёт и может им пользоваться; помеченная
+-- медицина не идёт в излишек. Хранится в сейве аддона: kept[id] = секция (по ней видно, что id не достался другому
+-- предмету). Чистка: хук на _G.CSE_ALifeDynamicObject_on_unregister (движок зовёт его при удалении любого серверного
+-- объекта, gwd_companion_extended_main) и ленивая проверка в is_kept (объекта нет или секция другая - пометка снимается).
+-- Офлайн-упаковка инвентаря отряда (sim_squad_scripted:pack_offline_inventory базы: отряд ушёл в офлайн - при смене
+-- уровня вместе с игроком, при удалении от него) удаляет все вещи бойцов и при выходе в онлайн создаёт их заново по
+-- секциям, с новыми id. Пометки с таких вещей не теряются: kept_drop переносит их в kept_pending (боец, секция,
+-- число), kept_restore_item / kept_restore ставят их на вещи той же секции, когда те снова у бойца
+----------------------------------------------------------------------------------------------------------------------
+local kept = {}
+
+-- Пометки вещей, удалённых офлайн-упаковкой: [id НПС] = {[секция] = число}
+local kept_pending = {}
+
+-- Секция серверного объекта id или nil
+local function section_of(id)
+  local se = type(id) == "number" and id > 0 and id < MAX_COUNT_ID_SIZE and alife():object(id)
+  return se and se:section_name() or nil
+end
+
+-- Предмет помечен «Не продавать»
+function is_kept(id)
+  local sec = id and kept[id]
+  if not sec then
+    return false
+  end
+  if section_of(id) ~= sec then
+    kept[id] = nil
+    return false
+  end
+  return true
+end
+
+-- Поставить (flag = true) или снять пометку. false - нет такого объекта
+function set_kept(id, flag)
+  if not flag then
+    if id then
+      kept[id] = nil
+    end
+    return true
+  end
+  local sec = section_of(id)
+  if not sec then
+    return false
+  end
+  kept[id] = sec
+  log("kept: %s (%s) - not for sale", tostring(id), sec)
+  return true
+end
+
+-- Переключить пометку; возвращает новое состояние
+function toggle_kept(id)
+  local now = not is_kept(id)
+  set_kept(id, now)
+  return now and is_kept(id)
+end
+
+-- Объект удалён (хук на CSE_ALifeDynamicObject_on_unregister; объект ещё в реестре ALife): пометка снимается. Горячий
+-- путь (удаление любого объекта): без пометки - одна проверка таблицы. Помеченная вещь бойца отряда-напарника, который
+-- сейчас в офлайне, - это офлайн-упаковка инвентаря отряда (в онлайне вещи удаляет только расход и продажа, а в
+-- офлайне у бойца никто вещей не забирает): пометка ждёт вещь той же секции в kept_pending. Ничего не возвращает
+-- (результат after-хука заменил бы результат функции базы)
+function kept_drop(id)
+  local sec = kept[id]
+  if sec == nil then
+    return
+  end
+  kept[id] = nil
+  local sim = alife()
+  local se = sim and sim:object(id)
+  local owner_id = se and se.parent_id
+  local owner = owner_id and owner_id ~= MAX_COUNT_ID_SIZE and sim:object(owner_id)
+  if owner and IsStalker(owner) and owner.online == false and axr_companions.is_companion_id(owner_id) then
+    local p = kept_pending[owner_id]
+    if not p then
+      p = {}
+      kept_pending[owner_id] = p
+    end
+    p[sec] = (p[sec] or 0) + 1
+    log("kept: %s (%s) of %s packed offline - the mark waits for the item to come back", tostring(id), sec,
+      tostring(owner_id))
+  end
+end
+
+-- Вещь item_id секции sec у бойца npc_id: вернуть ей пометку, если бойцу её должна офлайн-упаковка. true - пометка
+-- поставлена
+function kept_restore_item(npc_id, item_id, sec)
+  local p = kept_pending[npc_id]
+  local n = p and sec and p[sec]
+  if not n or is_kept(item_id) then
+    return false
+  end
+  kept[item_id] = sec
+  if n > 1 then
+    p[sec] = n - 1
+  else
+    p[sec] = nil
+    if next(p) == nil then
+      kept_pending[npc_id] = nil
+    end
+  end
+  log("kept: %s (%s) of %s - the mark restored after the offline pack", tostring(item_id), sec, tostring(npc_id))
+  return true
+end
+
+-- Вернуть пометки, которые бойцу должна офлайн-упаковка, вещам его инвентаря (если событие взятия вещи было
+-- пропущено): перед отбором к продаже и показом меню
+function kept_restore(npc)
+  if not (npc and kept_pending[npc:id()]) then
+    return
+  end
+  local npc_id = npc:id()
+  npc:iterate_inventory(function(owner, item)
+    if kept_pending[npc_id] then
+      kept_restore_item(npc_id, item:id(), item:section())
+    end
+  end, npc)
+end
+
+-- Боец погиб или больше не напарник: его ждущие пометки снимаются
+function kept_owner_gone(npc_id)
+  kept_pending[npc_id] = nil
+end
+
+-- Уборка ждущих пометок: боец пропал или больше не напарник
+function kept_prune()
+  for npc_id in pairs(kept_pending) do
+    if not axr_companions.is_companion_id(npc_id) then
+      kept_pending[npc_id] = nil
+    end
+  end
+end
+
+function kept_save(m_data)
+  m_data.kept = kept
+  m_data.kept_pending = kept_pending
+end
+
+function kept_load(m_data)
+  kept = {}
+  kept_pending = {}
+  if type(m_data) ~= "table" then
+    return
+  end
+  if type(m_data.kept) == "table" then
+    for id, sec in pairs(m_data.kept) do
+      if type(id) == "number" and type(sec) == "string" then
+        kept[id] = sec
+      end
+    end
+  end
+  if type(m_data.kept_pending) == "table" then
+    for npc_id, p in pairs(m_data.kept_pending) do
+      if type(npc_id) == "number" and type(p) == "table" then
+        local t = {}
+        for sec, n in pairs(p) do
+          if type(sec) == "string" and type(n) == "number" and n > 0 then
+            t[sec] = n
+          end
+        end
+        if next(t) ~= nil then
+          kept_pending[npc_id] = t
+        end
+      end
+    end
+  end
+end
+
+-- Объекты выключенного аддона пропущены при загрузке: их id свободны
+function kept_skipped(ids)
+  for id in pairs(ids) do
+    kept[id] = nil
+    kept_pending[id] = nil
+  end
+end

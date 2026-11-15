@@ -1,0 +1,206 @@
+-- gwd_companion_extended - аддон «Расширенные компаньоны»: продажа добычи и другие улучшения напарников. Сейчас в нём
+-- продажа добычи: напарник, который обыскал трупы и собрал добычу, по просьбе игрока бежит к торговцу своей (или
+-- союзной) группировки и продаёт найденное, выручка делится между ним и игроком. До 2026-11-14 аддон назывался
+-- gwd_companion_trade (префикс id - gwd_ct_).
+-- План и решения разработчика: plans/addon_companion_extended/plan.md (папка воркспейса plans).
+--
+-- Модули (gamedata\scripts\ аддона):
+--   gwd_companion_extended_main     эта точка входа: опции, схема, подписки, сейв
+--   gwd_companion_extended_common   общие помощники: лог, настройки, время, уровни, названия, отряд
+--   gwd_companion_extended_loot     учёт найденного по бойцам (ledger) и отбор вещей к продаже
+--   gwd_companion_extended_price    цена торговца: Lua-копия CTrade::GetItemPrice движка
+--   gwd_companion_extended_route    поиск базы с торговцем, угроза пути, решение «пойду / не пойду»
+--   gwd_companion_extended_errand   поручение: фазы, продажа, деление денег, сообщения, сейв
+--   gwd_companion_extended_scheme   схема логики gwd_companion_extended_errand (командир идёт к торговцу / к выходу с уровня)
+--   gwd_companion_extended_dialogs  предусловия, действия и тексты диалогов
+--   gwd_companion_extended_menu     пункт «Не продавать» в контекстном меню предмета (окно обмена с напарником)
+--   gwd_companion_extended_orders   «Атаковать «<база>»» в меню команд напарникам (средняя кнопка мыши): штурм
+--                                   вражеской базы локации, проводник после захвата (свои подписки и сейв)
+--   gwd_companion_extended_equipment снаряжение напарника в окне обмена: флаг движка, правила переноса, модель по
+--                                   костюму, защита и износ пояса (plans/addon_companion_extended/npc_equipment.md)
+-- Конфиги: configs\gwd_companion_extended\settings.ltx ([gwd_ce_settings], DLTX-патч system.ltx), секция логики
+-- gwd_companion_extended_errand@go (DLTX-патч scripts\beh_companion.ltx), диалоги (gameplay\gwd_companion_extended_dialogs.xml, патч
+-- global_dialogs), строки st_gwd_companion_extended.xml.
+--
+-- Аддон не заменяет файлов базы и не меняет её Lua: всё подключается DLTX / XMLOverride, регистрациями addons.* и
+-- событиями шины.
+-- Логи - utils.debug (видны с -logs или -dbgdev), строки начинаются с [addon:gwd_companion_extended].
+
+local common = gwd_companion_extended_common
+local log = common.log
+
+-- Ключ сейва аддона в m_data (save_state / load_state)
+local SAVE_KEY = "gwd_companion_extended"
+
+-- Приоритет подписки на on_level_changing: больше 0 - раньше подписок по умолчанию (axr_companions.on_level_changing)
+LEVEL_CHANGING_PRIORITY = 10
+
+-- Функции базы, через которые проходят приказы напарникам «жди» / «за мной» / «иди в точку» и переключатели «обыскивать
+-- трупы» / «подбирать вещи» по одному бойцу (первый аргумент - боец)
+ORDER_HOOKS = {
+  "axr_companions.set_companion_to_wait_state",
+  "axr_companions.set_companion_to_follow_state",
+  "axr_fight_from_cover.set_fight_from_point",
+  "axr_companions.switch_companion_loot_corpses",
+  "axr_companions.switch_companion_gather_items"
+}
+
+-- Переключатели «обыскивать трупы» / «подбирать вещи» всему отряду (ПДА): аргументы mode, боец, отряд
+SQUAD_ORDER_HOOKS = {
+  "axr_companions.set_companion_squad_loot_mode",
+  "axr_companions.set_companion_squad_gather_mode"
+}
+
+-- Опции: своя вкладка (подписи - ui_mm_<id>, подсказки - ui_mm_<id>_hint в st_gwd_companion_extended.xml)
+local function register_options()
+  addons.options.register_tab({id = common.OPT_TAB, order = 970})
+  -- аддон включён: выключен - диалог не виден; идущие поручения доводятся до конца (В9)
+  addons.options.register(common.OPT_TAB, {id = common.OPT_ENABLED, typ = "check", default = true})
+  -- метка ждущего на базе напарника на карте ПДА (В11)
+  addons.options.register(common.OPT_TAB, {id = common.OPT_WAIT_SPOT, typ = "check", default = true})
+end
+
+-- on_load вызывает движок в каждом Lua-состоянии, до меню, ПДА и партии: только регистрации
+function on_load(ctx)
+  log("on_load: version %s, path %s", tostring(ctx.version), tostring(ctx.path))
+  register_options()
+  -- схема логики командира в поручении: секции gwd_companion_extended_errand@... (scripts\beh_companion.ltx, патч аддона)
+  addons.register_scheme("gwd_companion_extended_errand", "gwd_companion_extended_scheme", "stalker")
+  -- «Давай переложим вещи»: пока открыт обмен этой ветки, у напарника видно и можно забрать всё, кроме снаряжения
+  -- (gwd_companion_extended_dialogs.item_available_hook; остальное время вызов идёт базе как есть)
+  addons.hook("actor_menu_inventory.CInventory_ItemAvailableToTrade", gwd_companion_extended_dialogs.item_available_hook)
+  -- пометка «Не продавать» снимается, когда предмет удалён (движок зовёт эту функцию на удаление любого серверного
+  -- объекта: горячий путь - unsafe, код хука - одна проверка таблицы)
+  addons.hook_after("CSE_ALifeDynamicObject_on_unregister", function(result, id)
+    common.kept_drop(id)
+  end, {unsafe = true})
+  -- пункт «Не продавать» / «Разрешить продажу» в меню предмета окна обмена с напарником (gwd_companion_extended_menu)
+  gwd_companion_extended_menu.register()
+  -- столбик «Атаковать «<база>»» в меню команд напарникам и хуки приказов, снимающие штурм
+  -- (gwd_companion_extended_orders; подписки и сейв - в его on_game_start)
+  gwd_companion_extended_orders.register()
+  -- приказы всем напарникам «жди» / «за мной» / «иди в точку» (клавиши axr_keybind, быстрое меню, ПДА, диалог) - все
+  -- пути базы идут через эти функции по каждому бойцу: бойцам отряда в поручении приказ не передаётся
+  -- (gwd_companion_extended_errand.order_hook; у остальных вызов идёт базе как есть)
+  for _, target in ipairs(ORDER_HOOKS) do
+    addons.hook(target, gwd_companion_extended_errand.order_hook)
+  end
+  -- то же для переключателей обыска и подбора: боец отряда в поручении не получает назад снятый флаг (В13) и не бежит
+  -- к трупу посреди поручения (gwd_companion_extended_errand.squad_order_hook / order_hook)
+  for _, target in ipairs(SQUAD_ORDER_HOOKS) do
+    addons.hook(target, gwd_companion_extended_errand.squad_order_hook)
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- События
+----------------------------------------------------------------------------------------------------------------------
+-- Учёт найденного: предмет пришёл к бойцу (любым путём: обыск трупа, подбор, подбор движком). Выход НПС в онлайн -
+-- отсчёт окна, в которое предметы не считаются (инвентарь при спавне)
+local function on_item_take(npc, item)
+  gwd_companion_extended_loot.on_item_take(npc, item)
+end
+
+-- Выход в онлайн: ещё и флаг снаряжения - до того, как движок разложит вещи бойца по слотам
+local function on_npc_spawn(npc, se_obj)
+  gwd_companion_extended_loot.on_npc_spawn(npc)
+  gwd_companion_extended_equipment.on_npc_spawn(npc)
+end
+
+local function on_npc_death(squad, se_npc)
+  gwd_companion_extended_loot.on_npc_death(squad, se_npc)
+  gwd_companion_extended_equipment.on_npc_death(se_npc)
+end
+
+local function on_update()
+  gwd_companion_extended_errand.update()
+  gwd_companion_extended_dialogs.exchange_tick()
+  gwd_companion_extended_equipment.tick()
+end
+
+-- Снаряжение напарника в окне обмена (gwd_companion_extended_equipment): правила переноса, модель по костюму, пояс
+local function on_equipment_before_move(npc, item, to_npc, place, slot, flags)
+  gwd_companion_extended_equipment.before_move(npc, item, to_npc, place, slot, flags)
+end
+
+local function on_equipment_changed(npc, place, slot, item, old_id)
+  gwd_companion_extended_equipment.equipment_changed(npc, place, slot, item, old_id)
+end
+
+local function on_npc_before_hit(npc, power, dir, who, bone, hit_type, impulse, flags)
+  gwd_companion_extended_equipment.on_before_hit(npc, power, dir, who, bone, hit_type, impulse, flags)
+end
+
+-- Игрок забрал вещь у бойца в окне обмена: учёт найденного уменьшается (пара событий - gwd_companion_extended_loot)
+local function on_npc_item_drop(npc, item)
+  gwd_companion_extended_loot.on_npc_item_drop(npc, item)
+end
+
+local function on_actor_item_take(item)
+  gwd_companion_extended_loot.on_actor_item_take(item)
+end
+
+local function on_menu_mode(mode, last_mode)
+  gwd_companion_extended_dialogs.on_menu_mode(mode, last_mode)
+  if mode ~= 4 then
+    gwd_companion_extended_loot.giving_reset()
+  end
+end
+
+local function on_level_changing()
+  gwd_companion_extended_errand.on_level_changing()
+end
+
+local function save_state(m_data)
+  local d = {v = 1}
+  gwd_companion_extended_loot.save(d)
+  gwd_companion_extended_errand.save(d)
+  common.kept_save(d)
+  gwd_companion_extended_equipment.save(d)
+  m_data[SAVE_KEY] = d
+end
+
+local function load_state(m_data)
+  local d = m_data[SAVE_KEY] or {}
+  gwd_companion_extended_loot.load(d)
+  gwd_companion_extended_errand.load(d)
+  common.kept_load(d)
+  gwd_companion_extended_equipment.load(d)
+  local n = 0
+  for _ in pairs(gwd_companion_extended_errand.errands) do
+    n = n + 1
+  end
+  log("load_state: %s errand(s)", tostring(n))
+end
+
+local function on_save_objects_skipped(skipped)
+  gwd_companion_extended_loot.skipped(skipped)
+  gwd_companion_extended_errand.skipped(skipped)
+  common.kept_skipped(skipped)
+  gwd_companion_extended_equipment.skipped(skipped)
+end
+
+-- Движок вызывает on_game_start всех модулей аддона при старте партии
+function on_game_start()
+  gwd_companion_extended_errand.reset()
+  gwd_companion_extended_price.reset_cache()
+  RegisterScriptCallback("npc_on_item_take", on_item_take)
+  RegisterScriptCallback("npc_on_item_drop", on_npc_item_drop)
+  RegisterScriptCallback("actor_on_item_take", on_actor_item_take)
+  RegisterScriptCallback("npc_on_net_spawn", on_npc_spawn)
+  RegisterScriptCallback("squad_on_npc_death", on_npc_death)
+  RegisterScriptCallback("actor_on_update", on_update)
+  -- раньше обработчика базы axr_companions (RegisterScriptCallback - приоритет 0; у RegisterScriptCallback третий
+  -- аргумент - throttle_ms, приоритет задаёт только event_bus.subscribe): поручение успевает закончиться и снять флаги
+  -- до того, как база решает, переносить ли отряд к игроку на новый уровень
+  event_bus.subscribe("on_level_changing", on_level_changing, {priority = LEVEL_CHANGING_PRIORITY})
+  RegisterScriptCallback("actor_menu_mode_changed", on_menu_mode)
+  RegisterScriptCallback("actor_menu_partner_equipment_before_move", on_equipment_before_move)
+  RegisterScriptCallback("actor_menu_partner_equipment_changed", on_equipment_changed)
+  -- пояс напарника: после обработчиков аддонов (приоритет 0), до резистов напарников базы (axr_companions, -100)
+  event_bus.subscribe("npc_on_before_hit", on_npc_before_hit,
+    {priority = gwd_companion_extended_equipment.HIT_PRIORITY})
+  RegisterScriptCallback("save_state", save_state)
+  RegisterScriptCallback("load_state", load_state)
+  RegisterScriptCallback("on_save_objects_skipped", on_save_objects_skipped)
+end

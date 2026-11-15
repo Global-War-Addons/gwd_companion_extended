@@ -1,0 +1,591 @@
+-- gwd_companion_extended_route - куда идти продавать и опасен ли путь.
+--
+-- Торговец «нашей» группировки (решение В2): торговец группировки игрока или дружественной ей. Ищется база
+-- (utils.level_bases), чей владелец - такая группировка (владелец известен).
+--   - На уровне игрока на базе нужен живой отряд торговца этой группировки (utils.smart_service_squad): командир
+--     физически подходит к нему и торгует.
+--   - База не на уровне игрока (соседняя локация): торговец не проверяется (решение разработчика 2026-11-15) - напарник
+--     «пришёл, продал, вернулся», продажа идёт расчётом до ухода в офлайн (цена - по файлу торговли группировки
+--     владельца, gwd_companion_extended_price.trader_ctx без объекта). Офлайн торговца могло и не быть: упакованная
+--     запись торговца (1 боец) гибнет в мета-бою первой, а заново служебные отряды плагин создаёт только смартам
+--     онлайн-уровня.
+--   - Соседние локации - utils.nearest_level, не дальше max_level_rings переходов.
+--   - Из нескольких годных баз уровня (своего или соседнего) - самая безопасная (safest): меньше угроза пути, при
+--     угрозах, отличающихся не больше threat_tie, - ближняя по длине пути (маршрут ниже; не построен - по глобальной
+--     карте sim_tables.level_offsets). Угроза считается не больше чем для max_route_candidates ближних баз.
+--   - Несколько переходов между парой уровней: выход и вход выбираются по отдельности (ближайший к старту участка и к
+--     его цели), пара «выход - его точка прибытия» не связывается (ограничение, решение разработчика 2026-11-14).
+--
+-- Маршрут (раздел 5.4 плана): ломаная по уровням, на каждом уровне - в его собственных метрах: напарник -> переход
+-- (level_changer) на следующий уровень цепочки -> ... -> переход обратно на уровне базы -> база. Глобальная карта для
+-- этого не годится: смещения уровней (game_levels.ltx, sim_tables.level_offsets) - в единицах карты, а позиции - в
+-- метрах. Пример: смещения Предбанника и Кордона разнесены на 214, а Кордон - 1500 м в длину; на «глобальной карте»
+-- уровни перекрываются, и отрезок «Предбанник -> база Кордона» шёл через случайные места обоих уровней.
+--   - Переходы - серверные объекты level_changer (alife():iterate_objects, один обход за сессию Lua); уровень
+--     назначения - свойство get_dest_level_name. Точка входа на следующий уровень - его переход обратно (рядом с
+--     точкой прибытия). Переходов между парой уровней несколько - берутся ближайшие к старту участка и к его цели.
+--   - Перехода с уровня нет - участка на этом уровне нет; перехода обратно на уровне базы нет - вместо участка круг
+--     радиусом corridor_m вокруг базы.
+--
+-- Угроза: враги - отряды уровней маршрута (sim_offline_control.get_squads_on_level) и упакованные гарнизоны смартов
+-- этих уровней (sim_garrison_pack.get_meta_entries), враждебные группировке игрока на момент разговора (мутанты - по
+-- count_mutants и настройке спавна мутантов). Служебные отряды (торговец, механик...) не считаются. Враг на пути -
+-- ближе corridor_m к участку своего уровня и в его пределах: позади старта участка (проекция t < 0) и за его концом
+-- (t > 1, в том числе за базой) - не считается. Вес бойца: 1 ближе corridor_core_m, дальше линейно до 0 у corridor_m.
+-- Угроза = взвешенная сумма бойцов / threat_norm. Реального риска в пути нет (В4): угроза решает только ответ в
+-- диалоге. Каждый засчитанный отряд - строка в логе (только при расчёте угрозы, раз на разговор).
+
+local common = gwd_companion_extended_common
+local log = common.log
+local setting = common.setting
+local level_of = common.level_of
+local global_xz = common.global_xz
+
+----------------------------------------------------------------------------------------------------------------------
+-- Базы с торговцем
+----------------------------------------------------------------------------------------------------------------------
+-- Слот торговца базы для лога (gw_location_pack_data.uniqueSmarts через sim_smart.uniqueSmarts: {торговец, механик,
+-- бармен, медик, уник}, как has_trader в gwd_quests_trader): место торговца занято - найм или база по умолчанию; слот
+-- не сбрасывается, когда отряд торговца погиб, отряд на занятое место возвращает плагин gw_eoc. Таблицу читаем каждый
+-- раз: при загрузке сейва база заменяет её целиком
+local function trader_slot(se)
+  local spec = sim_smart.uniqueSmarts and sim_smart.uniqueSmarts[se:name()]
+  return type(spec) == "table" and (tonumber(spec[1]) or 0) > 0
+end
+
+-- Что стоит на смарте (для лога отказа): живые отряды доски и упакованные записи с группировкой, числом и ролью
+-- (utils.smart_garrison, все группировки), слот торговца
+local function smart_contents(base_id, se)
+  local g = utils.smart_garrison(base_id)
+  local live, packed = {}, {}
+  for _, id in ipairs(g.squads or {}) do
+    local sq = alife_object(id)
+    if sq then
+      live[#live + 1] = string.format("%s %s (%s, %s) x%s", tostring(id), tostring(sq:section_name()),
+        tostring(sq.player_id), tostring(utils.squad_role(sq) or "-"), tostring(sq:npc_count()))
+    end
+  end
+  for _, e in ipairs(g.packed or {}) do
+    packed[#packed + 1] = string.format("%s (%s, %s) x%s", tostring(e.section), tostring(e.faction),
+      tostring(e.role or "-"), tostring(e.npc_count))
+  end
+  return string.format("; on the smart: live [%s], packed [%s], trader slot %s", table.concat(live, ", "),
+    table.concat(packed, ", "), trader_slot(se) and "1" or "0")
+end
+
+-- База годится: смарт, владелец известен и дружествен игроку. need_alive (база на уровне игрока) - и на ней живой отряд
+-- торговца этой группировки; без need_alive (соседняя локация) торговец не проверяется. Возвращает {base_id, faction,
+-- trader_squad_id (nil - не проверялся), trader ("live" / "not checked"), level_id}; не годится - nil и причина (для
+-- лога). detail - к причине отказа по торговцу дописать, что стоит на смарте
+function base_candidate(base_id, need_alive, detail)
+  local se = alife_object(base_id)
+  if not (se and IsSmart(se)) then
+    return nil, "not a smart"
+  end
+  local owner, known = common.base_owner(base_id)
+  if not (known and owner) then
+    return nil, "owner unknown"
+  end
+  if not common.friendly_faction(owner) then
+    return nil, "owner " .. tostring(owner) .. " is not friendly to " .. tostring(utils.actor_base_faction())
+  end
+  if not need_alive then
+    return {base_id = base_id, faction = owner, trader = "not checked", level_id = level_of(se)}
+  end
+  local squad, packed = utils.smart_service_squad(base_id, "trader", owner)
+  if squad == nil then
+    local why = packed == true and "the trader of " .. owner .. " is packed" or "no live trader of " .. owner
+    return nil, detail and why .. smart_contents(base_id, se) or why
+  end
+  return {base_id = base_id, faction = owner, trader_squad_id = squad, trader = "live", level_id = level_of(se)}
+end
+
+-- Все годные базы уровня. explain - каждая база уровня строкой в лог (годна или почему нет; нет живого торговца -
+-- что стоит на смарте)
+function level_candidates(level_id, need_alive, explain)
+  local out = {}
+  for _, id in ipairs(utils.level_bases(level_id)) do
+    local c, why = base_candidate(id, need_alive, explain)
+    if c then
+      out[#out + 1] = c
+    end
+    if explain then
+      log("route: base %s (%s), level %s: %s", tostring(id), common.base_title(id), tostring(level_id),
+        c and ("trader of " .. c.faction .. " (" .. c.trader .. ")") or tostring(why))
+    end
+  end
+  return out
+end
+
+-- Квадрат расстояния по глобальной карте между серверными объектами (нет смещения уровня - бесконечность). Только для
+-- объектов одного уровня или как запасной вариант: между уровнями масштаб карты и метров не совпадает (см. заголовок)
+local function global_dist2(a, b)
+  local ax, az = global_xz(a)
+  local bx, bz = global_xz(b)
+  if not (ax and bx) then
+    return math.huge
+  end
+  local dx, dz = ax - bx, az - bz
+  return dx * dx + dz * dz
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Маршрут по переходам между уровнями
+----------------------------------------------------------------------------------------------------------------------
+-- Переходы: [уровень] = {{x, z, dest = имя уровня назначения, id}}. Один обход alife за сессию Lua: переходы - объекты
+-- all.spawn (динамический спавн добавляет их редко и до первого разговора)
+local changers = nil
+
+-- Сбросить кэш переходов (стенд)
+function reset_cache()
+  changers = nil
+end
+
+function level_changers()
+  if changers then
+    return changers
+  end
+  local sim = alife()
+  if not sim then
+    return {}
+  end
+  local out, n, scanned = {}, 0, 0
+  local cls = clsid.level_changer_s
+  sim:iterate_objects(function(se)
+    scanned = scanned + 1
+    if se:clsid() == cls then
+      local lvl = level_of(se)
+      local dest = se.get_dest_level_name
+      if lvl and dest and dest ~= "" then
+        out[lvl] = out[lvl] or {}
+        table.insert(out[lvl], {x = se.position.x, z = se.position.z, dest = dest, id = se.id})
+        n = n + 1
+      end
+    end
+    return false
+  end)
+  changers = out
+  log("route: %s level changer(s) found among %s server object(s)", tostring(n), tostring(scanned))
+  return changers
+end
+
+-- Переходы уровня lvl на уровень dest_lvl
+local function changers_to(lvl, dest_lvl)
+  local name = alife():level_name(dest_lvl)
+  local out = {}
+  for _, c in ipairs(level_changers()[lvl] or {}) do
+    if c.dest == name then
+      out[#out + 1] = c
+    end
+  end
+  return out
+end
+
+local function dist(ax, az, bx, bz)
+  local dx, dz = ax - bx, az - bz
+  return math.sqrt(dx * dx + dz * dz)
+end
+
+-- Число для лога: digits знаков после точки (по умолчанию 0)
+local function fmt_num(v, digits)
+  return string.format("%." .. (digits or 0) .. "f", v)
+end
+
+-- Ближайшая к точке (x, z) точка списка: переход и расстояние. list - переходы {x, z}
+local function nearest_point(list, x, z)
+  local best, best_d
+  for _, c in ipairs(list) do
+    local d = dist(c.x, c.z, x, z)
+    if not best_d or d < best_d then
+      best, best_d = c, d
+    end
+  end
+  return best, best_d
+end
+
+-- Цепочка уровней {from, ..., to} по связям уровней (utils.level_neighbours), не длиннее max_depth переходов; nil - нет
+function level_path(from, to, max_depth)
+  if from == nil or to == nil then
+    return nil
+  end
+  if from == to then
+    return {from}
+  end
+  local prev = {[from] = from}
+  local ring = {from}
+  for _ = 1, max_depth do
+    local next_ring = {}
+    for _, id in ipairs(ring) do
+      for _, n in ipairs(utils.level_neighbours(id)) do
+        if prev[n] == nil then
+          prev[n] = id
+          if n == to then
+            local path = {to}
+            local cur = to
+            while cur ~= from do
+              cur = prev[cur]
+              table.insert(path, 1, cur)
+            end
+            return path
+          end
+          next_ring[#next_ring + 1] = n
+        end
+      end
+    end
+    if #next_ring == 0 then
+      return nil
+    end
+    ring = next_ring
+  end
+  return nil
+end
+
+-- Маршрут от серверного объекта se_from до базы base_id: список участков {level, ax, az, bx, bz} - не больше одного на
+-- уровень, в метрах уровня (ax == bx и az == bz - круг вокруг базы: на её уровне нет перехода обратно). Второе
+-- значение - длина пути в метрах, третье - путь полный (на каждом уровне цепочки есть участок). nil - нет цепочки
+-- уровней
+function build_route(se_from, base_id)
+  local se_base = alife_object(base_id)
+  local la, lb = level_of(se_from), level_of(se_base)
+  if not (la and lb) then
+    return nil
+  end
+  local depth = math.max(1, math.floor(setting("max_level_rings", 1)))
+  local path = level_path(la, lb, depth)
+  if not path then
+    return nil
+  end
+  local legs, len, complete = {}, 0, true
+  local bx, bz = se_base.position.x, se_base.position.z
+  -- старт участка на текущем уровне (nil - неизвестен: на уровне нет перехода с предыдущего)
+  local sx, sz = se_from.position.x, se_from.position.z
+  for i = 1, #path - 1 do
+    local cur, nxt = path[i], path[i + 1]
+    local exits = changers_to(cur, nxt)
+    if sx then
+      local e = nearest_point(exits, sx, sz)
+      if e then
+        legs[#legs + 1] = {level = cur, ax = sx, az = sz, bx = e.x, bz = e.z}
+        len = len + dist(sx, sz, e.x, e.z)
+      else
+        complete = false
+      end
+    else
+      complete = false
+    end
+    -- вход на следующий уровень: его переход обратно, ближайший к цели участка там (база или выход дальше)
+    local entries = changers_to(nxt, cur)
+    local entry
+    if nxt == lb then
+      entry = nearest_point(entries, bx, bz)
+    elseif path[i + 2] then
+      local onward = changers_to(nxt, path[i + 2])
+      local best_d
+      for _, n in ipairs(entries) do
+        local _, d = nearest_point(onward, n.x, n.z)
+        if d and (not best_d or d < best_d) then
+          entry, best_d = n, d
+        end
+      end
+    end
+    if entry then
+      sx, sz = entry.x, entry.z
+    else
+      sx, sz = nil, nil
+    end
+  end
+  if sx then
+    legs[#legs + 1] = {level = lb, ax = sx, az = sz, bx = bx, bz = bz}
+    len = len + dist(sx, sz, bx, bz)
+  else
+    legs[#legs + 1] = {level = lb, ax = bx, az = bz, bx = bx, bz = bz}
+    complete = false
+  end
+  return legs, len, complete
+end
+
+-- Длина пути до базы в метрах: по маршруту, если он полный, иначе по глобальной карте (запасной вариант)
+function route_length(se_from, base_id)
+  local legs, len, complete = build_route(se_from, base_id)
+  if legs and complete then
+    return len
+  end
+  return math.sqrt(global_dist2(se_from, alife_object(base_id)))
+end
+
+-- Переходы уровня level_id, через которые отряд уходит к уровню dest_level: на следующий уровень цепочки (level_path,
+-- не длиннее max_level_rings). Цепочки нет или переходов на следующий уровень нет - все переходы уровня (уходить всё
+-- равно через один из них). Пусто - уровень тот же или переходов на уровне нет. Элементы - {x, z, dest, id}
+function exit_points(level_id, dest_level)
+  if level_id == nil or dest_level == nil or level_id == dest_level then
+    return {}
+  end
+  local depth = math.max(1, math.floor(setting("max_level_rings", 1)))
+  local path = level_path(level_id, dest_level, depth)
+  local out = path and path[2] and changers_to(level_id, path[2]) or {}
+  if #out == 0 then
+    out = level_changers()[level_id] or {}
+  end
+  return out
+end
+
+-- Расстояние по горизонтали от точки (x, z) до ближайшего перехода списка (exit_points); nil - список пуст
+function nearest_exit_dist(list, x, z)
+  local _, d = nearest_point(list, x, z)
+  return d
+end
+
+-- Самая безопасная база из списка годных (list - кандидаты base_candidate): угроза пути (threat) считается для не
+-- больше max_route_candidates баз с самым коротким путём; из баз с угрозой не больше минимальной + threat_tie -
+-- ближняя по длине пути. kind - "local" / "remote" для лога: строка на кандидата (угроза, путь) и выбор. Кандидату
+-- пишутся поля way (м), threat, top
+function safest(se_from, list, kind)
+  if #list == 0 then
+    return nil
+  end
+  for _, c in ipairs(list) do
+    c.way = route_length(se_from, c.base_id)
+  end
+  table.sort(list, function(x, y)
+    if x.way ~= y.way then
+      return x.way < y.way
+    end
+    return x.base_id < y.base_id
+  end)
+  local n = math.max(1, math.floor(setting("max_route_candidates", 6)))
+  local tie = math.max(0, setting("threat_tie", 0.05))
+  local min_threat
+  for i = 1, math.min(n, #list) do
+    local c = list[i]
+    c.threat, c.top = threat(se_from, c.base_id, true)
+    if not min_threat or c.threat < min_threat then
+      min_threat = c.threat
+    end
+    log("route: %s candidate base %s (%s): threat %s (top %s), way %s m", kind, tostring(c.base_id),
+      common.base_title(c.base_id), fmt_num(c.threat, 2), tostring(c.top), fmt_num(c.way))
+  end
+  for i = n + 1, #list do
+    log("route: %s candidate base %s (%s): way %s m - not evaluated (max_route_candidates %s)", kind,
+      tostring(list[i].base_id), common.base_title(list[i].base_id), fmt_num(list[i].way), tostring(n))
+  end
+  local best
+  for i = 1, math.min(n, #list) do
+    if list[i].threat <= min_threat + tie then
+      best = list[i]
+      break
+    end
+  end
+  log("route: %s trader chosen: base %s (%s), threat %s, way %s m", kind, tostring(best.base_id),
+    common.base_title(best.base_id), fmt_num(best.threat, 2), fmt_num(best.way))
+  return best
+end
+
+-- Торговец на уровне напарника (se_from - его серверный объект): самая безопасная из годных баз (safest); nil - нет
+function local_trader(se_from)
+  local lvl = level_of(se_from)
+  if not lvl then
+    return nil
+  end
+  return safest(se_from, level_candidates(lvl, true, true), "local")
+end
+
+-- Торговец на соседней локации: ближайший уровень с годной базой не дальше max_level_rings переходов (сам уровень
+-- напарника не считается); на уровне - самая безопасная база (safest). Возвращает кандидата с полем ring или nil. Базы
+-- найденного уровня - в лог (почему годна или нет)
+function remote_trader(se_from)
+  local lvl = level_of(se_from)
+  if not lvl then
+    return nil
+  end
+  local rings = math.floor(setting("max_level_rings", 1))
+  if rings < 1 then
+    return nil
+  end
+  local found = {}
+  local level_id, ring = utils.nearest_level(lvl, function(id)
+    if id == lvl then
+      return false
+    end
+    if found[id] == nil then
+      found[id] = level_candidates(id, false)
+    end
+    return #found[id] > 0
+  end, rings)
+  if not level_id then
+    return nil
+  end
+  level_candidates(level_id, false, true)
+  local best = safest(se_from, found[level_id], "remote")
+  if best then
+    best.ring = ring
+  end
+  return best
+end
+
+-- Время в пути до базы (игровые секунды): длина пути (route_length) / offline_speed, не меньше transit_min_game_min
+function travel_seconds(se_from, base_id)
+  local d = route_length(se_from, base_id)
+  local speed = setting("offline_speed", 2.0)
+  local min_sec = setting("transit_min_game_min", 20) * 60
+  if d == math.huge or speed <= 0 then
+    return min_sec
+  end
+  return math.max(min_sec, math.floor(d / speed))
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Угроза
+----------------------------------------------------------------------------------------------------------------------
+-- Группировка враждебна игроку на пути: люди - враги группировки игрока, мутанты - по count_mutants и спавну мутантов
+function hostile(faction)
+  if not faction or faction == "trader" then
+    return false
+  end
+  if common.is_monster_faction(faction) then
+    return common.setting_bool("count_mutants", true) and utils.mutants_enabled() == true
+  end
+  local actor_faction = utils.actor_base_faction()
+  return actor_faction ~= nil and faction ~= actor_faction and game_relations.is_factions_enemies(actor_faction,
+    faction) == true
+end
+
+-- Расстояние от точки (px, pz) до отрезка A-B и параметр проекции t (0 - у A, 1 - у B)
+function segment_distance(px, pz, ax, az, bx, bz)
+  local vx, vz = bx - ax, bz - az
+  local len2 = vx * vx + vz * vz
+  local t = 0
+  if len2 > 0 then
+    t = ((px - ax) * vx + (pz - az) * vz) / len2
+  end
+  local tc = common.clamp(t, 0, 1)
+  local cx, cz = ax + vx * tc, az + vz * tc
+  local dx, dz = px - cx, pz - cz
+  return math.sqrt(dx * dx + dz * dz), t
+end
+
+-- Вес бойца на расстоянии d от участка: 1 ближе core, дальше линейно до 0 у corridor
+function corridor_weight(d, core, corridor)
+  if d > corridor then
+    return 0
+  end
+  if d <= core or corridor <= core then
+    return 1
+  end
+  return (corridor - d) / (corridor - core)
+end
+
+-- Угроза пути от se_from до базы base_id: число (0 - чисто) и группировка самого сильного врага на пути. quiet - без
+-- строк лога (сравнение кандидатов в safest: строка на кандидата пишется там)
+function threat(se_from, base_id, quiet)
+  local log = quiet and function() end or log
+  local legs, len, complete = build_route(se_from, base_id)
+  if not legs then
+    log("route: threat to %s = 0 (no chain of levels to the base)", tostring(base_id))
+    return 0, nil
+  end
+  local corridor = setting("corridor_m", 150)
+  local core = math.min(setting("corridor_core_m", 75), corridor)
+  local leg_of = {}
+  local levels = {}
+  for _, leg in ipairs(legs) do
+    leg_of[leg.level] = leg
+    levels[#levels + 1] = leg.level
+    log("route: leg on level %s: (%s, %s) -> (%s, %s), %s m", tostring(leg.level), fmt_num(leg.ax), fmt_num(leg.az),
+      fmt_num(leg.bx), fmt_num(leg.bz), fmt_num(dist(leg.ax, leg.az, leg.bx, leg.bz)))
+  end
+  local by_faction = {}
+  local total = 0
+
+  -- what - описание для лога (строится только для засчитанных)
+  local function consider(lvl, faction, px, pz, count, what)
+    local leg = leg_of[lvl]
+    if not (leg and px and count and count > 0) or not hostile(faction) then
+      return
+    end
+    local d, t = segment_distance(px, pz, leg.ax, leg.az, leg.bx, leg.bz)
+    if t < 0 or t > 1 then
+      return
+    end
+    local w = corridor_weight(d, core, corridor)
+    if w <= 0 then
+      return
+    end
+    total = total + count * w
+    by_faction[faction] = (by_faction[faction] or 0) + count * w
+    log("route: + %s (%s) x%s, level %s, d %s m, t %s, weight %s", what(), tostring(faction), tostring(count),
+      tostring(lvl), fmt_num(d), fmt_num(t, 2), fmt_num(w, 2))
+  end
+
+  -- живые отряды уровней маршрута (кроме напарников и служебных)
+  for _, id in ipairs(sim_offline_control.get_squads_on_level(levels)) do
+    local squad = alife_object(id)
+    if squad and IsSquad(squad) and not axr_companions.companion_squads[id] and
+      not sim_garrison_pack.is_service_section(squad:section_name()) then
+      consider(level_of(squad), squad.player_id, squad.position.x, squad.position.z, squad:npc_count(), function()
+        return string.format("live squad %s %s", tostring(id), tostring(squad:section_name()))
+      end)
+    end
+  end
+  -- упакованные гарнизоны смартов этих уровней (игрок ушёл с уровня - отрядов нет, есть записи); служебные - нет
+  for _, lvl in ipairs(levels) do
+    for _, smart_id in ipairs(utils.level_smarts(lvl)) do
+      local entries = sim_garrison_pack.get_meta_entries(smart_id)
+      if entries and #entries > 0 then
+        local se_smart = alife_object(smart_id)
+        if se_smart then
+          for _, e in ipairs(entries) do
+            if sim_garrison_pack.is_combat_meta_entry(e) then
+              consider(lvl, e.faction, se_smart.position.x, se_smart.position.z, tonumber(e.npc_count) or 0, function()
+                return string.format("packed garrison of smart %s %s: %s", tostring(smart_id), se_smart:name(),
+                  tostring(e.section))
+              end)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local top, top_n
+  for f, n in pairs(by_faction) do
+    if not top_n or n > top_n or (n == top_n and f < top) then
+      top, top_n = f, n
+    end
+  end
+  local norm = setting("threat_norm", 12)
+  local value = norm > 0 and total / norm or 0
+  log("route: threat to %s (%s) = %s (%s fighters weighted, top %s, actor faction %s, way %s m%s)", tostring(base_id),
+    common.base_title(base_id), fmt_num(value, 2), fmt_num(total, 1), tostring(top),
+    tostring(utils.actor_base_faction()), fmt_num(len), complete and "" or ", incomplete")
+  return value, top
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Решение напарника
+----------------------------------------------------------------------------------------------------------------------
+-- По угрозе: "agree" | "risky" (согласие по броску) | "refuse" (бросок не удался) | "refuse_high".
+-- roll_agree, roll_haggle - числа 0..1 (бросок делается один раз за разговор). Возвращает итог, шанс уговоров (0 -
+-- уговорить нельзя) и новую долю НПС при уговорах
+function decide(value, share, roll_agree, roll_haggle)
+  local res
+  if value < setting("threat_ok", 0.2) then
+    return "agree", 0, share
+  end
+  local high = value >= setting("threat_refuse", 0.8)
+  if high then
+    res = "refuse_high"
+  else
+    local p_agree = common.clamp(1 - value * setting("agree_k", 1.0), setting("p_min", 0.1), 1)
+    if roll_agree < p_agree then
+      return "risky", 0, share
+    end
+    res = "refuse"
+  end
+  local new_share = common.haggle_share(share)
+  local p_haggle = 0
+  if new_share > share and (not high or common.setting_bool("haggle_on_high", false)) then
+    p_haggle = common.clamp(setting("haggle_base", 0.5) + (new_share - share) * setting("haggle_k", 1.5) - value *
+      setting("haggle_threat_k", 0.5), 0, setting("haggle_max_p", 0.9))
+  end
+  return res, p_haggle, new_share, roll_haggle ~= nil and roll_haggle < p_haggle
+end

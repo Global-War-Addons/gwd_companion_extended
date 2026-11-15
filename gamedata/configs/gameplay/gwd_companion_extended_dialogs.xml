@@ -1,0 +1,243 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Диалоги аддона gwd_companion_extended. Подключены в [dialogs] (configs\mod_system_gwd_companion_extended.ltx) и дописаны
+     в инфопоршень global_dialogs (mod_info_portions_gwd_companion_extended.xml): видимость решают предусловия.
+     Решение считается один раз в действии фразы 0 (gwd_companion_extended_dialogs.on_ask), ответ НПС - первая фраза,
+     чьё предусловие выполнено; у каждого ответа НПС есть запасная фраза (r_unknown, d_unknown, no_offer, p_other): если
+     не подходит ни одна, движок падает «No available phrase to say». Фразы с подстановками - script_text. Текст -
+     только id строк. -->
+<game_dialogs>
+  <!-- «Сможешь сходить и продать найденные вещи?» - дерево раздела 3.2 плана -->
+  <dialog id="gwd_ce_sell_loot">
+    <precondition>dialogs_axr_companion.is_actor_companion</precondition>
+    <precondition>gwd_companion_extended_dialogs.can_ask</precondition>
+    <phrase_list>
+      <phrase id="0">
+        <text>st_gwd_ce_ask</text>
+        <action>gwd_companion_extended_dialogs.on_ask</action>
+        <next>10</next>
+        <next>11</next>
+        <next>12</next>
+        <next>13</next>
+        <next>14</next>
+        <next>15</next>
+        <next>16</next>
+        <next>20</next>
+        <next>30</next>
+        <next>17</next>
+      </phrase>
+      <!-- отказы сразу -->
+      <phrase id="10">
+        <precondition>gwd_companion_extended_dialogs.r_nothing</precondition>
+        <text>st_gwd_ce_nothing</text>
+      </phrase>
+      <phrase id="11">
+        <precondition>gwd_companion_extended_dialogs.r_few</precondition>
+        <text>st_gwd_ce_few</text>
+      </phrase>
+      <phrase id="12">
+        <precondition>gwd_companion_extended_dialogs.r_wounded</precondition>
+        <text>st_gwd_ce_wounded</text>
+      </phrase>
+      <phrase id="13">
+        <precondition>gwd_companion_extended_dialogs.r_combat</precondition>
+        <text>st_gwd_ce_combat</text>
+      </phrase>
+      <phrase id="14">
+        <precondition>gwd_companion_extended_dialogs.r_surge</precondition>
+        <text>st_gwd_ce_surge</text>
+      </phrase>
+      <phrase id="15">
+        <precondition>gwd_companion_extended_dialogs.r_cooldown</precondition>
+        <text>st_gwd_ce_cooldown</text>
+      </phrase>
+      <phrase id="16">
+        <precondition>gwd_companion_extended_dialogs.r_tired</precondition>
+        <text>st_gwd_ce_tired</text>
+      </phrase>
+      <!-- запасной ответ: решения нет (действие фразы 0 упало) - без него движок падает «No available phrase to say» -->
+      <phrase id="17">
+        <precondition>gwd_companion_extended_dialogs.r_unknown</precondition>
+        <text>st_gwd_ce_not_now</text>
+      </phrase>
+      <!-- торговец на этой локации -->
+      <phrase id="20">
+        <precondition>gwd_companion_extended_dialogs.r_local</precondition>
+        <text>st_gwd_ce_local_offer</text>
+        <script_text>gwd_companion_extended_dialogs.t_local_offer</script_text>
+        <next>21</next>
+        <next>22</next>
+      </phrase>
+      <phrase id="21">
+        <text>st_gwd_ce_local_share</text>
+        <script_text>gwd_companion_extended_dialogs.t_local_share</script_text>
+        <next>23</next>
+        <next>24</next>
+      </phrase>
+      <phrase id="22">
+        <text>st_gwd_ce_local_no</text>
+      </phrase>
+      <phrase id="23">
+        <precondition>gwd_companion_extended_dialogs.has_offer</precondition>
+        <text>st_gwd_ce_local_go</text>
+        <action>gwd_companion_extended_dialogs.start_local</action>
+      </phrase>
+      <phrase id="24">
+        <precondition>gwd_companion_extended_dialogs.no_offer</precondition>
+        <text>st_gwd_ce_not_now</text>
+      </phrase>
+      <!-- торговца на этой локации нет -->
+      <phrase id="30">
+        <precondition>gwd_companion_extended_dialogs.r_far</precondition>
+        <text>st_gwd_ce_nobody_here</text>
+        <next>31</next>
+        <next>32</next>
+        <next>33</next>
+      </phrase>
+      <phrase id="31">
+        <precondition>gwd_companion_extended_dialogs.r_no_trader</precondition>
+        <text>st_gwd_ce_ask_neighbour</text>
+        <next>34</next>
+      </phrase>
+      <phrase id="32">
+        <precondition>gwd_companion_extended_dialogs.r_remote</precondition>
+        <text>st_gwd_ce_ask_remote</text>
+        <next>40</next>
+        <next>41</next>
+        <next>42</next>
+        <next>43</next>
+        <next>44</next>
+      </phrase>
+      <phrase id="33">
+        <text>st_gwd_ce_later</text>
+      </phrase>
+      <phrase id="34">
+        <text>st_gwd_ce_nobody_there</text>
+      </phrase>
+      <!-- ответ про соседнюю локацию: решение по угрозе пути -->
+      <phrase id="40">
+        <precondition>gwd_companion_extended_dialogs.d_agree</precondition>
+        <text>st_gwd_ce_remote_agree</text>
+        <script_text>gwd_companion_extended_dialogs.t_remote_agree</script_text>
+        <action>gwd_companion_extended_dialogs.start_remote</action>
+      </phrase>
+      <phrase id="41">
+        <precondition>gwd_companion_extended_dialogs.d_risky</precondition>
+        <text>st_gwd_ce_remote_risky</text>
+        <action>gwd_companion_extended_dialogs.start_remote</action>
+      </phrase>
+      <phrase id="42">
+        <precondition>gwd_companion_extended_dialogs.d_refuse</precondition>
+        <text>st_gwd_ce_remote_refuse</text>
+        <script_text>gwd_companion_extended_dialogs.t_refuse</script_text>
+        <next>50</next>
+        <next>51</next>
+        <next>52</next>
+      </phrase>
+      <phrase id="43">
+        <precondition>gwd_companion_extended_dialogs.d_refuse_high</precondition>
+        <text>st_gwd_ce_remote_refuse_high</text>
+        <script_text>gwd_companion_extended_dialogs.t_refuse_high</script_text>
+        <next>50</next>
+        <next>51</next>
+        <next>52</next>
+      </phrase>
+      <phrase id="44">
+        <precondition>gwd_companion_extended_dialogs.d_unknown</precondition>
+        <text>st_gwd_ce_not_now</text>
+      </phrase>
+      <!-- после отказа: уговоры (одна попытка за разговор), «пойдём вместе», «ну и ладно» -->
+      <phrase id="50">
+        <precondition>gwd_companion_extended_dialogs.can_haggle</precondition>
+        <text>st_gwd_ce_haggle</text>
+        <script_text>gwd_companion_extended_dialogs.t_haggle</script_text>
+        <action>gwd_companion_extended_dialogs.on_haggle</action>
+        <next>53</next>
+        <next>54</next>
+      </phrase>
+      <phrase id="51">
+        <text>st_gwd_ce_together</text>
+        <next>55</next>
+      </phrase>
+      <phrase id="52">
+        <text>st_gwd_ce_whatever</text>
+        <action>gwd_companion_extended_dialogs.on_refused</action>
+      </phrase>
+      <phrase id="53">
+        <precondition>gwd_companion_extended_dialogs.haggle_ok</precondition>
+        <text>st_gwd_ce_haggle_ok</text>
+        <script_text>gwd_companion_extended_dialogs.t_haggle_ok</script_text>
+        <action>gwd_companion_extended_dialogs.start_remote_haggled</action>
+      </phrase>
+      <phrase id="54">
+        <precondition>gwd_companion_extended_dialogs.haggle_fail</precondition>
+        <text>st_gwd_ce_haggle_fail</text>
+        <action>gwd_companion_extended_dialogs.on_refused</action>
+      </phrase>
+      <phrase id="55">
+        <text>st_gwd_ce_together_ok</text>
+      </phrase>
+    </phrase_list>
+  </dialog>
+
+  <!-- Напарник в поручении рядом с игроком (игрок его догнал): «Ну как, продал?» -->
+  <dialog id="gwd_ce_errand_status">
+    <precondition>dialogs_axr_companion.is_actor_companion</precondition>
+    <precondition>gwd_companion_extended_dialogs.in_errand</precondition>
+    <phrase_list>
+      <phrase id="0">
+        <text>st_gwd_ce_status_ask</text>
+        <next>1</next>
+        <next>2</next>
+        <next>3</next>
+        <next>4</next>
+      </phrase>
+      <phrase id="1">
+        <precondition>gwd_companion_extended_dialogs.p_trading</precondition>
+        <text>st_gwd_ce_status_trading</text>
+        <next>10</next>
+        <next>11</next>
+      </phrase>
+      <phrase id="2">
+        <precondition>gwd_companion_extended_dialogs.p_go_local</precondition>
+        <text>st_gwd_ce_status_going</text>
+        <next>10</next>
+        <next>11</next>
+      </phrase>
+      <phrase id="3">
+        <precondition>gwd_companion_extended_dialogs.p_go_exit</precondition>
+        <text>st_gwd_ce_status_leaving</text>
+        <next>10</next>
+        <next>11</next>
+      </phrase>
+      <!-- запасной ответ: поручение закончилось или фаза сменилась, пока игрок выбирал реплику -->
+      <phrase id="4">
+        <precondition>gwd_companion_extended_dialogs.p_other</precondition>
+        <text>st_gwd_ce_status_done</text>
+      </phrase>
+      <phrase id="10">
+        <text>st_gwd_ce_status_cancel</text>
+        <action>gwd_companion_extended_dialogs.on_cancel</action>
+        <next>12</next>
+      </phrase>
+      <phrase id="11">
+        <text>st_gwd_ce_status_ok</text>
+      </phrase>
+      <phrase id="12">
+        <text>st_gwd_ce_status_cancel_ok</text>
+      </phrase>
+    </phrase_list>
+  </dialog>
+  <!-- «Давай переложим вещи»: свободный обмен с напарником в обе стороны (кроме его снаряжения в слотах и в руках);
+       окно - обмен базы (npc:use), что видно у напарника - хук аддона на CInventory_ItemAvailableToTrade -->
+  <dialog id="gwd_ce_exchange">
+    <precondition>dialogs_axr_companion.is_actor_companion</precondition>
+    <precondition>gwd_companion_extended_dialogs.can_exchange</precondition>
+    <phrase_list>
+      <phrase id="0">
+        <text>st_gwd_ce_exchange</text>
+        <action>gwd_companion_extended_dialogs.open_exchange</action>
+        <action>dialogs.break_dialog</action>
+      </phrase>
+    </phrase_list>
+  </dialog>
+</game_dialogs>
