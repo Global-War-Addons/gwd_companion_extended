@@ -14,6 +14,23 @@ No file of the base is replaced and no Lua of the base is changed: the logic sec
 `scripts\beh_companion.ltx`, the dialogs are an own XML and a patch of the info portion `global_dialogs`, the rest are
 `addons.*` registrations (options, scheme) and events of the bus.
 
+## Companion tiles in the command menu
+
+The quick command menu (middle mouse button) shows a row of tiles along the top of the screen: one per living fighter
+of every companion squad. A tile sits on the same plate as the command buttons: a picture of the fighter above and a
+health bar under it. The picture is a render of the current model visual of the fighter (`tiles_show_visual` in
+`configs\gwd_companion_extended\settings.ltx`; until the model is rendered, on R1 and for offline fighters - the
+portrait; `tiles_show_visual = false` - always the portrait). The health is refreshed while the menu is open; dead
+fighters and those who left the squad are not shown. Tiles are informational only - they are not clickable and do not
+interfere with the buttons of the menu. They appear and disappear with it.
+
+Model framing: waist up with the head by default (`tiles_preview_fit = 0.6`; `1` - the whole model). The engine places
+the camera by the skeleton bones (the top above the head bone, the bottom at the feet): every fighter stands the same
+in the frame, a backpack or a weapon does not shift it. The frame has the proportions of the tile picture on the
+screen - the model is not stretched on 4:3 or on a wide screen. `tiles_preview_pan_y` and `tiles_preview_distance` are small adjustments in
+meters (`0` by default). The fit mode needs an engine with `level.ui_preview_fit`; an older engine shows a square
+picture, undistorted.
+
 ## Selling the loot: how to play
 
 1. Hire a companion and let him loot bodies and/or pick up items (the command menu of the companion).

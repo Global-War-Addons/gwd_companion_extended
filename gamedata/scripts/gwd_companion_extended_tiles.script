@@ -1,0 +1,367 @@
+-- gwd_companion_extended_tiles - companion tiles in the quick command menu (gwd_companion_extended addon).
+--
+-- The quick command menu (middle mouse button, ui_addon_companions_context_menu.xml) gets a row of info tiles along
+-- the top of the screen: one tile per living member of every companion squad. A tile is the command-button plate
+-- (the same texture and slice as the buttons of the menu) with a picture of the member above and a health bar under
+-- it. The health bar shows the current health of the NPC (health / max_health) and is refreshed while the menu is
+-- open. Tiles are informational only: no callbacks, no input.
+--
+-- Picture of the tile (config [gwd_ce_settings] of the addon, settings.ltx):
+--   tiles_show_visual = true  - the current model visual of the NPC (npc:get_visual_name(), rendered by the engine
+--                               preview renderer level.ui_preview_thumb); the portrait icon is shown until the
+--                               picture is rendered and stays when the engine cannot render models (R1) or the
+--                               member has no game object;
+--   tiles_show_visual = false - the portrait icon (character_icon; for many fighters it is the "NO DATA" plate).
+--
+-- The tiles are plain statics attached to the menu window (SetAutoDelete): they appear and die with the window. They
+-- are built in the hook on addonCompanionsContextMenu.InitControls (the menu window and its buttons are ready) and
+-- refreshed from update(), which gwd_companion_extended_main calls on actor_on_update while the menu is open. The
+-- state is dropped when the menu closes (the hook on CloseTheMenu), so update() never touches a dead menu.
+--
+-- Layout is in the menu window coordinates (1024x768 stretched to the screen): the row is centered at the top and at
+-- most ROW_MAX_W wide, so it stays between the addon columns of the menu (x 242..782) and never overlaps them.
+
+local common = gwd_companion_extended_common
+local log = common.log
+
+-- Tile: the button plate behind the picture and the health bar (window coordinates)
+local TILE_W = 72
+local TILE_H = 62
+local PICTURE_H = 44
+local PICTURE_INSET = 4
+local BAR_H = 7
+local BAR_INSET = 4
+local TILE_STEP = TILE_W + 8
+
+-- Row at the top of the screen: centered on x, at most ROW_MAX_W wide
+local ROW_Y = 12
+local ROW_CENTER_X = 512
+local ROW_MAX_W = 500
+
+-- The plate of the command buttons: the texture and the slice of gw_addon_button in ui_addon_companions_context_menu.xml
+-- (<texture x="0" y="42" width="247" height="43">ui\ui_addon_companion_menu</texture>), stretched to the tile
+local BUTTON_TEXTURE = "ui\\ui_addon_companion_menu"
+local BUTTON_TEX_RECT = {0, 42, 247, 85}
+
+-- Health bar: a dark track and a colored fill (the white fill texture of the base, tinted with SetColor)
+local BAR_TEXTURE = "ui\\gw_music_white"
+
+-- The picture of a model (level.ui_preview_thumb) is asked for not more often than every THUMB_POLL_MS; the engine
+-- renders one model a frame and answers with "" until the picture is ready
+local THUMB_POLL_MS = 100
+
+-- The menu window is in 1024x768 coordinates, stretched to the screen along each axis separately: on a wide screen a
+-- unit along x is wider on the screen than along y by (screen width / height) / (1024 / 768)
+local UI_ASPECT = 1024 / 768
+
+-- Framing of an engine without level.ui_preview_fit (the camera at 1.85 x the box radius, a square frame): the view
+-- up by LEGACY_PAN_Y and the camera farther by LEGACY_DISTANCE show the head and the torso; added to the config
+-- adjustments tiles_preview_pan_y / tiles_preview_distance
+local LEGACY_PAN_Y = 0.5
+local LEGACY_DISTANCE = 1.7
+
+-- Tiles of the open menu: {size, yaw, pitch, fit, pan_y, distance, aspect, tex_w, tex_h, ui_kx, poll_at,
+-- items = {{id, pic, fill, x, y, w, visual, icon, thumb_done}}}; nil - the menu is closed. Only the statics are kept:
+-- the member itself is looked up again on every update (no stale object references)
+local tiles = nil
+
+-- How much wider a window unit along x is on the screen than along y: 1 on 4:3, 4/3 on 16:9
+function ui_x_stretch(screen_w, screen_h)
+  if not (screen_w and screen_h) or screen_w <= 0 or screen_h <= 0 then
+    return 1
+  end
+  return (screen_w / screen_h) / UI_ASPECT
+end
+
+-- The frame of the model picture for the picture area pic_w x pic_h (window units) on a screen with the x stretch
+-- ui_kx: the frame proportions (width / height; 0 - square) and the texture size in texels, as the engine makes it
+-- (level_script.cpp ui_preview_settings: width = size, height = clamp(size / aspect, 32, 512) rounded).
+-- fit_engine - the engine has level.ui_preview_fit (the real frame proportions in its projection): the frame takes
+-- the on-screen proportions of the area, so the picture fills it unstretched; otherwise a square frame (the
+-- projection of the old framing stretches any non-square frame)
+function picture_frame(size, pic_w, pic_h, ui_kx, fit_engine)
+  if not fit_engine or pic_w <= 0 or pic_h <= 0 then
+    return 0, size, size
+  end
+  local aspect = pic_w / pic_h * ui_kx
+  local h = common.clamp(size / aspect, 32, 512)
+  return aspect, size, math.floor(h + 0.5)
+end
+
+-- The window rect of a texture tex_w x tex_h fitted in the picture area pic_w x pic_h at (pic_x, pic_y), centered,
+-- with the texture proportions kept on the screen (ui_kx - the x stretch of the window): x, y, w, h
+function fit_rect(pic_x, pic_y, pic_w, pic_h, tex_w, tex_h, ui_kx)
+  local w, h = pic_w, pic_h
+  if tex_w > 0 and tex_h > 0 then
+    -- the window width of the texture at the full area height: its on-screen proportions over the x stretch
+    local full_w = pic_h * tex_w / tex_h / ui_kx
+    if full_w > pic_w then
+      h = math.floor(pic_w * tex_h * ui_kx / tex_w + 0.5)
+    else
+      w = math.floor(full_w + 0.5)
+    end
+  end
+  local x = pic_x + math.floor((pic_w - w) / 2)
+  local y = pic_y + math.floor((pic_h - h) / 2)
+  return x, y, w, h
+end
+
+-- Health bar color: green at full health, red at empty
+local function bar_color(ratio)
+  local r = math.floor(60 + 160 * (1 - ratio) + 0.5)
+  local g = math.floor(60 + 150 * ratio + 0.5)
+  local b = math.floor(50 + 30 * ratio + 0.5)
+  return GetARGB(255, r, g, b)
+end
+
+-- Health of the online NPC as 0..1: the health property of the game object over its max_health()
+local function npc_ratio(npc)
+  local max_hp = npc:max_health()
+  if not max_hp or max_hp <= 0 then
+    return 0
+  end
+  return common.clamp01(npc.health / max_hp)
+end
+
+-- Health of the member as 0..1: the online game object (live health) or the server object (an offline member);
+-- 0 - no object or dead
+local function member_ratio(id)
+  local st = db.storage[id]
+  local npc = st and st.object
+  if npc then
+    if not npc:alive() then
+      return 0
+    end
+    return npc_ratio(npc)
+  end
+  local sim = alife()
+  local se = sim and sim:object(id)
+  if not (se and se.alive and se:alive()) then
+    return 0
+  end
+  return common.clamp01(se:health())
+end
+
+-- Character icon texture id of the member (textures_descr\ui_npc_unique*.xml) or nil - only trader-abstract server
+-- objects (stalkers) have one
+local function member_icon(id)
+  local sim = alife()
+  local se = sim and sim:object(id)
+  if not (se and IsStalker(se) and se.character_icon) then
+    return nil
+  end
+  local icon = se:character_icon()
+  if type(icon) ~= "string" or icon == "" then
+    return nil
+  end
+  return icon
+end
+
+-- Current model visual of the member (get_visual_name: without ".ogf", as level.ui_preview_thumb wants) or nil - the
+-- member is offline or the engine has no get_visual_name
+local function member_visual(id)
+  local st = db.storage[id]
+  local npc = st and st.object
+  if not (npc and npc.get_visual_name) then
+    return nil
+  end
+  local visual = npc:get_visual_name()
+  if type(visual) ~= "string" or visual == "" then
+    return nil
+  end
+  return visual
+end
+
+-- Show the model visual instead of the portrait: config tiles_show_visual and the engine that can render models
+-- (level.ui_preview_thumb is R2 / R4 / GL only)
+local function visual_mode()
+  if not common.setting_bool("tiles_show_visual", true) then
+    return false
+  end
+  return level.ui_preview_thumb ~= nil and level.ui_preview_supported ~= nil and level.ui_preview_supported()
+end
+
+-- A static in the menu window: freed with the window (SetAutoDelete). tex_rect - {x1, y1, x2, y2} of the texture
+local function make_static(wnd, x, y, w, h, texture, color, tex_rect)
+  local st = CUIStatic()
+  st:SetAutoDelete(true)
+  wnd:AttachChild(st)
+  st:SetWndRect(Frect():set(x, y, x + w, y + h))
+  if texture then
+    st:InitTexture(texture)
+    if tex_rect then
+      st:SetTextureRect(Frect():set(tex_rect[1], tex_rect[2], tex_rect[3], tex_rect[4]))
+    end
+    st:SetStretchTexture(true)
+    st:SetColor(color or GetARGB(255, 255, 255, 255))
+  end
+  st:Show(true)
+  return st
+end
+
+-- Put a ready picture in the picture static of the tile. The texture size is known (picture_frame: the frame the
+-- engine renders), not read back: GetTextureRect right after InitTexture of a $user$ texture still holds the rect of
+-- the previous texture (the portrait icon). The texture rect is set to the whole frame and the picture is fitted in
+-- the area with the texture proportions kept on the screen - the model is not stretched on 4:3 or on a wide screen
+local function show_picture(item, name)
+  item.pic:InitTexture(name)
+  item.pic:SetTextureRect(Frect():set(0, 0, tiles.tex_w, tiles.tex_h))
+  item.pic:SetStretchTexture(true)
+  item.pic:SetColor(GetARGB(255, 255, 255, 255))
+  local x, y, w, h = fit_rect(item.pic_x, item.pic_y, item.pic_w, item.pic_h, tiles.tex_w, tiles.tex_h, tiles.ui_kx)
+  item.pic:SetWndRect(Frect():set(x, y, x + w, y + h))
+end
+
+-- The framing of the tile pictures for the next level.ui_preview_thumb calls (on = true) or back to the engine
+-- framing (on = false): the framing is engine-global, other windows (the base building panel) must not get it
+local function apply_framing(on)
+  if not level.ui_preview_framing then
+    return
+  end
+  if on then
+    level.ui_preview_framing(0, tiles.pan_y, 0, tiles.distance, tiles.aspect)
+  else
+    level.ui_preview_framing(0, 0, 0, 0, 0)
+  end
+  if level.ui_preview_fit then
+    level.ui_preview_fit(on and tiles.fit or 0)
+  end
+end
+
+-- Drop the state of the open menu (the statics die with its window)
+function hide()
+  if not tiles then
+    return
+  end
+  tiles = nil
+  log("tiles: hidden")
+end
+
+-- Refresh the model pictures and the health bars (actor_on_update while the menu is open)
+function update()
+  if not tiles then
+    return
+  end
+  local now = time_global()
+  local ask_thumbs = not tiles.poll_at or now - tiles.poll_at >= THUMB_POLL_MS
+  if ask_thumbs then
+    tiles.poll_at = now
+  end
+  local framed = false
+  for i = 1, #tiles.items do
+    local item = tiles.items[i]
+    -- the model picture: the engine renders it in a few frames (one model a frame), the icon stays until it is ready
+    if ask_thumbs and item.visual and not item.thumb_done then
+      if not framed then
+        apply_framing(true)
+        framed = true
+      end
+      local tex = level.ui_preview_thumb(item.visual, tiles.yaw, tiles.pitch, tiles.size)
+      if type(tex) == "string" and tex ~= "" then
+        show_picture(item, tex)
+        item.thumb_done = true
+      end
+    end
+    local ratio = member_ratio(item.id)
+    local w = math.floor(item.w * ratio + 0.5)
+    item.fill:SetWndRect(Frect():set(item.x, item.y, item.x + w, item.y + BAR_H))
+    item.fill:SetColor(bar_color(ratio))
+  end
+  if framed then
+    apply_framing(false)
+  end
+end
+
+-- Build the tiles row in the menu window: one tile per living member of every companion squad
+function build(wnd)
+  hide()
+  local ids = addons.companions.list()
+  if type(ids) ~= "table" or #ids == 0 then
+    return
+  end
+  local members = {}
+  for i = 1, #ids do
+    if member_ratio(ids[i]) > 0 then
+      members[#members + 1] = ids[i]
+    end
+  end
+  if #members == 0 then
+    log("tiles: no living companions - no tiles")
+    return
+  end
+  local use_visual = visual_mode()
+  local size = math.floor(common.setting("tiles_preview_size", 128))
+  size = common.clamp(size, 32, 512)
+  local yaw = common.setting("tiles_preview_yaw", 0)
+  local pitch = common.setting("tiles_preview_pitch", 0)
+  -- framing of the model picture. The engine with level.ui_preview_fit fits the top part of the model box of
+  -- tiles_preview_fit of its height (the head down; 1 - the whole model) in the frame; pan (positive - the view up,
+  -- the model lower in the picture) and distance (positive - farther, the model smaller) are small adjustments on
+  -- top, meters. An older engine frames by the box radius: the legacy pan / distance show the head and the torso
+  local fit_engine = level.ui_preview_fit ~= nil
+  local fit = common.clamp(common.setting("tiles_preview_fit", 0.6), 0.05, 1)
+  local pan_y = common.setting("tiles_preview_pan_y", 0)
+  local distance = common.setting("tiles_preview_distance", 0)
+  if not fit_engine then
+    pan_y = pan_y + LEGACY_PAN_Y
+    distance = distance + LEGACY_DISTANCE
+  end
+  local dev = device()
+  local ui_kx = ui_x_stretch(dev.width, dev.height)
+  -- the row is centered and compressed to fit between the menu columns
+  local n = #members
+  local step = TILE_STEP
+  if n * step > ROW_MAX_W then
+    step = math.floor(ROW_MAX_W / n)
+  end
+  local tile_w = step - 8
+  if tile_w > TILE_W then
+    tile_w = TILE_W
+  end
+  if tile_w < 24 then
+    tile_w = 24
+  end
+  -- the picture fills the tile inside the insets; the frame of the model picture takes the on-screen proportions of
+  -- the area (picture_frame), the framing is set around each batch of thumbnail calls (apply_framing in update())
+  local pic_w = tile_w - PICTURE_INSET * 2
+  local pic_h = PICTURE_H
+  local aspect, tex_w, tex_h = picture_frame(size, pic_w, pic_h, ui_kx, fit_engine)
+  local x0 = ROW_CENTER_X - math.floor(step * n / 2)
+  local bar_y = ROW_Y + TILE_H - BAR_H - BAR_INSET
+  local bar_w = tile_w - BAR_INSET * 2
+  local state = {size = size, yaw = yaw, pitch = pitch, fit = fit, pan_y = pan_y, distance = distance,
+    aspect = aspect, tex_w = tex_w, tex_h = tex_h, ui_kx = ui_kx, poll_at = false, items = {}}
+  for i = 1, n do
+    local id = members[i]
+    local x = x0 + (i - 1) * step + math.floor((step - tile_w) / 2)
+    -- the plate of the command buttons under the picture and the bar
+    make_static(wnd, x, ROW_Y, tile_w, TILE_H, BUTTON_TEXTURE, nil, BUTTON_TEX_RECT)
+    -- the picture: the model visual (the icon until it is rendered) or the icon; a dark plate when there is no icon
+    local icon = member_icon(id)
+    local px, py = x + PICTURE_INSET, ROW_Y + PICTURE_INSET
+    local pic = make_static(wnd, px, py, pic_w, pic_h,
+      icon or BAR_TEXTURE, icon and nil or GetARGB(255, 30, 34, 30))
+    local visual = use_visual and member_visual(id) or nil
+    -- health bar: dark track and a colored fill (resized in update())
+    local bx = x + BAR_INSET
+    make_static(wnd, bx, bar_y, bar_w, BAR_H, BAR_TEXTURE, GetARGB(255, 25, 28, 25))
+    local fill = make_static(wnd, bx, bar_y, bar_w, BAR_H, BAR_TEXTURE, bar_color(1))
+    state.items[#state.items + 1] = {id = id, pic = pic, visual = visual, thumb_done = false,
+      pic_x = px, pic_y = py, pic_w = pic_w, pic_h = pic_h,
+      fill = fill, x = bx, y = bar_y, w = bar_w}
+  end
+  tiles = state
+  update()
+  log("tiles: %d companion tile(s) built (%s)", n, use_visual and "model visuals" or "portrait icons")
+end
+
+-- Hooks of the quick command menu: build the tiles when its window is ready and drop them when it closes. Called
+-- from gwd_companion_extended_main.on_load (the hook owner is the addon of the current on_load)
+function register()
+  addons.hook_after("ui_addon_companion_quick_menu.addonCompanionsContextMenu.InitControls", function(result, menu)
+    build(menu)
+  end)
+  addons.hook_after("ui_addon_companion_quick_menu.addonCompanionsContextMenu.CloseTheMenu", function(result, menu)
+    hide()
+  end)
+end
