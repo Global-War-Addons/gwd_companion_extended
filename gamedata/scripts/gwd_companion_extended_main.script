@@ -17,6 +17,8 @@
 --   gwd_companion_extended_orders   «Атаковать «<база>»» в меню команд напарникам (средняя кнопка мыши): штурм
 --                                   вражеской базы локации, проводник после захвата (свои подписки и сейв)
 --   gwd_companion_extended_tiles    companion tiles (portrait and health bar) at the top of the quick command menu
+--   gwd_companion_extended_previews ImGui-инструмент «Превью напарников» (F10 -> «Аддоны»): настройка картинок плиток
+--                                   на лету, сохранение в профиле пользователя (addons.user_data)
 --   gwd_companion_extended_equipment снаряжение напарника в окне обмена: флаг движка, правила переноса, модель по
 --                                   костюму, защита и износ пояса (plans/addon_companion_extended/npc_equipment.md)
 -- Конфиги: configs\gwd_companion_extended\settings.ltx ([gwd_ce_settings], DLTX-патч system.ltx), секция логики
@@ -82,6 +84,9 @@ function on_load(ctx)
   gwd_companion_extended_orders.register()
   -- companion tiles (portrait and health bar) at the top of the quick command menu (gwd_companion_extended_tiles)
   gwd_companion_extended_tiles.register()
+  -- ImGui-инструмент «Превью напарников»: сохранённые значения плиток - поверх settings.ltx, окно - только если движок
+  -- умеет ImGui-инструменты аддонов (gwd_companion_extended_previews)
+  gwd_companion_extended_previews.register(ctx)
   -- приказы всем напарникам «жди» / «за мной» / «иди в точку» (клавиши axr_keybind, быстрое меню, ПДА, диалог) - все
   -- пути базы идут через эти функции по каждому бойцу: бойцам отряда в поручении приказ не передаётся
   -- (gwd_companion_extended_errand.order_hook; у остальных вызов идёт базе как есть)

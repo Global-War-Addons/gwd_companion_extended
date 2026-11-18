@@ -237,8 +237,146 @@
         <text>Ты слишком далеко - штурм «%s» отменяем, идём к тебе.</text>
     </string>
 
-    <!-- Снаряжение напарника: в слот оружия выдан ствол, к которому у напарника нет патронов (%s - название ствола) -->
-    <string id="st_gwd_ce_no_ammo">
-        <text>Нет патронов к «%s». Пока воюю другим.</text>
+    <!-- ImGui-инструмент «Превью напарников» (gwd_companion_extended_previews): редактор F10 -> «Аддоны» -->
+    <string id="st_gwd_ce_prev_tool">
+        <text>Превью напарников</text>
+    </string>
+    <string id="st_gwd_ce_prev_tool_hint">
+        <text>Картинки в плитках напарников меню команд (средняя кнопка мыши): модель или портрет, размер и кадр - на лету</text>
+    </string>
+    <string id="st_gwd_ce_prev_sec_picture">
+        <text>Картинка</text>
+    </string>
+    <string id="st_gwd_ce_prev_sec_frame">
+        <text>Кадр модели</text>
+    </string>
+    <string id="st_gwd_ce_prev_sec_values">
+        <text>Значения</text>
+    </string>
+    <string id="st_gwd_ce_prev_sec_companions">
+        <text>Напарники</text>
+    </string>
+    <string id="st_gwd_ce_prev_show_visual">
+        <text>Модель бойца (иначе портрет)</text>
+    </string>
+    <string id="st_gwd_ce_prev_show_visual_hint">
+        <text>Включено - в плитке рендер текущей модели бойца, выключено - портрет (у многих бойцов это заглушка «NO DATA»). На R1 и у бойцов в офлайне - всегда портрет.</text>
+    </string>
+    <string id="st_gwd_ce_prev_size">
+        <text>Размер текстуры, тексели</text>
+    </string>
+    <string id="st_gwd_ce_prev_size_hint">
+        <text>Ширина текстуры превью; высота - по пропорциям картинки плитки на экране. Больше - чётче, но дороже по памяти. Один размер на все плитки.</text>
+    </string>
+    <string id="st_gwd_ce_prev_fit">
+        <text>Доля модели в кадре</text>
+    </string>
+    <string id="st_gwd_ce_prev_fit_hint">
+        <text>Какая часть модели от макушки вниз входит в кадр: 0.6 - по пояс с головой, 1 - модель целиком. Движок сам ставит камеру по костям скелета.</text>
+    </string>
+    <string id="st_gwd_ce_prev_yaw">
+        <text>Поворот камеры, градусы</text>
+    </string>
+    <string id="st_gwd_ce_prev_yaw_hint">
+        <text>Поворот камеры вокруг модели: 0 - лицом к камере, положительно и отрицательно - вполоборота в разные стороны.</text>
+    </string>
+    <string id="st_gwd_ce_prev_pitch">
+        <text>Камера выше, градусы</text>
+    </string>
+    <string id="st_gwd_ce_prev_pitch_hint">
+        <text>Камера выше модели и смотрит сверху (положительно) или ниже и смотрит снизу (отрицательно).</text>
+    </string>
+    <string id="st_gwd_ce_prev_pan_y">
+        <text>Сдвиг кадра по вертикали, м</text>
+    </string>
+    <string id="st_gwd_ce_prev_pan_y_hint">
+        <text>Положительно - вид выше, модель в кадре ниже; отрицательно - вид ниже. 0 - без поправки.</text>
+    </string>
+    <string id="st_gwd_ce_prev_distance">
+        <text>Поправка дистанции, м</text>
+    </string>
+    <string id="st_gwd_ce_prev_distance_hint">
+        <text>Положительно - камера дальше, модель мельче; отрицательно - ближе, модель крупнее (часть может уйти за край кадра). 0 - без поправки.</text>
+    </string>
+    <string id="st_gwd_ce_prev_ini_value">
+        <text>В settings.ltx: %s</text>
+    </string>
+    <string id="st_gwd_ce_prev_no_render">
+        <text>Рендер не умеет картинки моделей (R1 или старая сборка): в плитках портреты.</text>
+    </string>
+    <string id="st_gwd_ce_prev_legacy">
+        <text>Движок без кадра «вписать» (level.ui_preview_fit): доля модели не действует, кадр квадратный.</text>
+    </string>
+    <string id="st_gwd_ce_prev_apply_note">
+        <text>Изменения сразу перерисовывают плитки открытого меню команд; ползунок применяется, когда его отпустили. Свои значения отмечены «*». Каждое новое значение - новая картинка в кэше превью до конца игры.</text>
+    </string>
+    <string id="st_gwd_ce_prev_state_ini">
+        <text>Все значения - из settings.ltx.</text>
+    </string>
+    <string id="st_gwd_ce_prev_state_unsaved">
+        <text>Есть несохранённые изменения: без «Сохранить» они пропадут при загрузке сейва или выходе из игры.</text>
+    </string>
+    <string id="st_gwd_ce_prev_state_saved">
+        <text>Свои значения сохранены в профиле пользователя и действуют во всех сейвах.</text>
+    </string>
+    <string id="st_gwd_ce_prev_no_store">
+        <text>Сохранение недоступно: сборка игры без файлов профиля аддонов (addons.user_data).</text>
+    </string>
+    <string id="st_gwd_ce_prev_save_failed">
+        <text>Не удалось сохранить: %s</text>
+    </string>
+    <string id="st_gwd_ce_prev_reset">
+        <text>Сбросить к settings.ltx</text>
+    </string>
+    <string id="st_gwd_ce_prev_reset_hint">
+        <text>Убрать все свои значения, в том числе сохранённые в профиле: плитки снова берут settings.ltx.</text>
+    </string>
+    <string id="st_gwd_ce_prev_save">
+        <text>Сохранить</text>
+    </string>
+    <string id="st_gwd_ce_prev_save_hint">
+        <text>Сохранить свои значения в профиле пользователя: они применяются при каждом запуске игры, в любом сейве.</text>
+    </string>
+    <string id="st_gwd_ce_prev_copy">
+        <text>Скопировать как ltx</text>
+    </string>
+    <string id="st_gwd_ce_prev_copy_hint">
+        <text>Строки «ключ = значение» всех настроек плиток - в буфер обмена и в поле ниже: вставить в settings.ltx аддона как новые умолчания.</text>
+    </string>
+    <string id="st_gwd_ce_prev_copied">
+        <text>Скопировано в буфер обмена</text>
+    </string>
+    <string id="st_gwd_ce_prev_ltx_label">
+        <text>Строки для секции [gwd_ce_settings] файла settings.ltx (выделить, Ctrl+C):</text>
+    </string>
+    <string id="st_gwd_ce_prev_hide_ltx">
+        <text>Скрыть строки</text>
+    </string>
+    <string id="st_gwd_ce_prev_no_game">
+        <text>Плитки есть только в игре: значения можно менять и здесь, увидеть результат - после загрузки.</text>
+    </string>
+    <string id="st_gwd_ce_prev_open_menu">
+        <text>Открыть меню команд</text>
+    </string>
+    <string id="st_gwd_ce_prev_close_menu">
+        <text>Закрыть меню команд</text>
+    </string>
+    <string id="st_gwd_ce_prev_menu_hint">
+        <text>Меню команд напарникам, как по средней кнопке мыши: плитки в нём перерисовываются сразу после изменения. F10 сделает это окно прозрачным, меню останется видно.</text>
+    </string>
+    <string id="st_gwd_ce_prev_tiles_count">
+        <text>плиток: %d</text>
+    </string>
+    <string id="st_gwd_ce_prev_no_companions">
+        <text>Напарников нет.</text>
+    </string>
+    <string id="st_gwd_ce_prev_col_name">
+        <text>Боец</text>
+    </string>
+    <string id="st_gwd_ce_prev_col_visual">
+        <text>Модель</text>
+    </string>
+    <string id="st_gwd_ce_prev_offline">
+        <text>офлайн - портрет</text>
     </string>
 </string_table>

@@ -237,8 +237,146 @@
         <text>You're too far away - calling off the assault on "%s", coming to you.</text>
     </string>
 
-    <!-- Снаряжение напарника: в слот оружия выдан ствол, к которому у напарника нет патронов (%s - название ствола) -->
-    <string id="st_gwd_ce_no_ammo">
-        <text>No ammo for "%s". I will fight with something else for now.</text>
+    <!-- ImGui-инструмент «Превью напарников» (gwd_companion_extended_previews): редактор F10 -> «Аддоны» -->
+    <string id="st_gwd_ce_prev_tool">
+        <text>Companion previews</text>
+    </string>
+    <string id="st_gwd_ce_prev_tool_hint">
+        <text>Pictures in the companion tiles of the command menu (middle mouse button): model or portrait, size and framing - on the fly</text>
+    </string>
+    <string id="st_gwd_ce_prev_sec_picture">
+        <text>Picture</text>
+    </string>
+    <string id="st_gwd_ce_prev_sec_frame">
+        <text>Model framing</text>
+    </string>
+    <string id="st_gwd_ce_prev_sec_values">
+        <text>Values</text>
+    </string>
+    <string id="st_gwd_ce_prev_sec_companions">
+        <text>Companions</text>
+    </string>
+    <string id="st_gwd_ce_prev_show_visual">
+        <text>Fighter model (otherwise the portrait)</text>
+    </string>
+    <string id="st_gwd_ce_prev_show_visual_hint">
+        <text>On - the tile shows a render of the current model of the fighter, off - the portrait (for many fighters it is the "NO DATA" plate). On R1 and for offline fighters - always the portrait.</text>
+    </string>
+    <string id="st_gwd_ce_prev_size">
+        <text>Texture size, texels</text>
+    </string>
+    <string id="st_gwd_ce_prev_size_hint">
+        <text>Width of the preview texture; the height follows the on-screen proportions of the tile picture. Larger is sharper but costs more memory. One size for all the tiles.</text>
+    </string>
+    <string id="st_gwd_ce_prev_fit">
+        <text>Part of the model in the frame</text>
+    </string>
+    <string id="st_gwd_ce_prev_fit_hint">
+        <text>How much of the model from the top of the head down fits in the frame: 0.6 - waist up with the head, 1 - the whole model. The engine places the camera by the skeleton bones.</text>
+    </string>
+    <string id="st_gwd_ce_prev_yaw">
+        <text>Camera yaw, degrees</text>
+    </string>
+    <string id="st_gwd_ce_prev_yaw_hint">
+        <text>Camera turn around the model: 0 - facing the camera, positive and negative - a three-quarter view to either side.</text>
+    </string>
+    <string id="st_gwd_ce_prev_pitch">
+        <text>Camera pitch, degrees</text>
+    </string>
+    <string id="st_gwd_ce_prev_pitch_hint">
+        <text>The camera is above the model looking down (positive) or below it looking up (negative).</text>
+    </string>
+    <string id="st_gwd_ce_prev_pan_y">
+        <text>Vertical frame shift, m</text>
+    </string>
+    <string id="st_gwd_ce_prev_pan_y_hint">
+        <text>Positive - the view goes up, the model is lower in the picture; negative - the view goes down. 0 - no adjustment.</text>
+    </string>
+    <string id="st_gwd_ce_prev_distance">
+        <text>Distance adjustment, m</text>
+    </string>
+    <string id="st_gwd_ce_prev_distance_hint">
+        <text>Positive - the camera is farther, the model is smaller; negative - closer, the model is larger (a part may leave the frame). 0 - no adjustment.</text>
+    </string>
+    <string id="st_gwd_ce_prev_ini_value">
+        <text>In settings.ltx: %s</text>
+    </string>
+    <string id="st_gwd_ce_prev_no_render">
+        <text>The renderer cannot draw model pictures (R1 or an old build): the tiles show portraits.</text>
+    </string>
+    <string id="st_gwd_ce_prev_legacy">
+        <text>The engine has no fit framing (level.ui_preview_fit): the part of the model does nothing, the frame is square.</text>
+    </string>
+    <string id="st_gwd_ce_prev_apply_note">
+        <text>Changes redraw the tiles of the open command menu at once; a slider applies when released. Your own values are marked with "*". Each new value is a new picture in the preview cache until the game is closed.</text>
+    </string>
+    <string id="st_gwd_ce_prev_state_ini">
+        <text>All the values come from settings.ltx.</text>
+    </string>
+    <string id="st_gwd_ce_prev_state_unsaved">
+        <text>There are unsaved changes: without "Save" they are lost on loading a save or quitting the game.</text>
+    </string>
+    <string id="st_gwd_ce_prev_state_saved">
+        <text>Your values are saved in the user profile and apply to every save.</text>
+    </string>
+    <string id="st_gwd_ce_prev_no_store">
+        <text>Saving is not available: the game build has no addon profile files (addons.user_data).</text>
+    </string>
+    <string id="st_gwd_ce_prev_save_failed">
+        <text>Could not save: %s</text>
+    </string>
+    <string id="st_gwd_ce_prev_reset">
+        <text>Reset to settings.ltx</text>
+    </string>
+    <string id="st_gwd_ce_prev_reset_hint">
+        <text>Remove all your values, the saved ones too: the tiles use settings.ltx again.</text>
+    </string>
+    <string id="st_gwd_ce_prev_save">
+        <text>Save</text>
+    </string>
+    <string id="st_gwd_ce_prev_save_hint">
+        <text>Save your values in the user profile: they apply on every game start, in any save.</text>
+    </string>
+    <string id="st_gwd_ce_prev_copy">
+        <text>Copy as ltx</text>
+    </string>
+    <string id="st_gwd_ce_prev_copy_hint">
+        <text>The "key = value" lines of all the tile settings - to the clipboard and into the field below: paste them into settings.ltx of the addon as the new defaults.</text>
+    </string>
+    <string id="st_gwd_ce_prev_copied">
+        <text>Copied to the clipboard</text>
+    </string>
+    <string id="st_gwd_ce_prev_ltx_label">
+        <text>Lines for the [gwd_ce_settings] section of settings.ltx (select, Ctrl+C):</text>
+    </string>
+    <string id="st_gwd_ce_prev_hide_ltx">
+        <text>Hide the lines</text>
+    </string>
+    <string id="st_gwd_ce_prev_no_game">
+        <text>The tiles exist only in the game: the values can be changed here too, the result is visible after loading.</text>
+    </string>
+    <string id="st_gwd_ce_prev_open_menu">
+        <text>Open the command menu</text>
+    </string>
+    <string id="st_gwd_ce_prev_close_menu">
+        <text>Close the command menu</text>
+    </string>
+    <string id="st_gwd_ce_prev_menu_hint">
+        <text>The command menu of the companions, as with the middle mouse button: its tiles are redrawn right after a change. F10 makes this window transparent, the menu stays visible.</text>
+    </string>
+    <string id="st_gwd_ce_prev_tiles_count">
+        <text>tiles: %d</text>
+    </string>
+    <string id="st_gwd_ce_prev_no_companions">
+        <text>No companions.</text>
+    </string>
+    <string id="st_gwd_ce_prev_col_name">
+        <text>Fighter</text>
+    </string>
+    <string id="st_gwd_ce_prev_col_visual">
+        <text>Model</text>
+    </string>
+    <string id="st_gwd_ce_prev_offline">
+        <text>offline - portrait</text>
     </string>
 </string_table>

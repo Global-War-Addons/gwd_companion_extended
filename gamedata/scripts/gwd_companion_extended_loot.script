@@ -264,16 +264,6 @@ local function equipped_ids(npc)
   if ai then
     out[ai:id()] = "hands"
   end
-  -- ствол игрока, который боец на время боя вынул из слота 2 / 3 (нет патронов) и сменил заряженным из рюкзака (движок,
-  -- npc:equipment_swapped; gwd_companion_extended_equipment): он лежит в рюкзаке, но это снаряжение - не продаётся
-  if npc.equipment_swapped then
-    for slot = 2, 3 do
-      local sid = npc:equipment_swapped(slot)
-      if sid and sid >= 0 then
-        out[sid] = "swapped"
-      end
-    end
-  end
   return out
 end
 

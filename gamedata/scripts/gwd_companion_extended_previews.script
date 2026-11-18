@@ -1,0 +1,591 @@
+-- gwd_companion_extended_previews - ImGui-инструмент «Превью напарников» аддона gwd_companion_extended: настройка
+-- картинок в плитках напарников меню команд (средняя кнопка мыши, gwd_companion_extended_tiles) на лету.
+--
+-- Где: редактор F10 -> меню «Аддоны» -> «Расширенные компаньоны» -> «Превью напарников». Инструмент есть, только если
+-- движок умеет ImGui-инструменты аддонов (addons.imgui_editor_state(), см. register); без них аддон работает как
+-- раньше, плитки берут settings.ltx (и сохранённые значения, если они есть - см. ниже).
+--
+-- Как работает:
+--   - виджеты окна - все настройки плиток tiles_* секции [gwd_ce_settings] (SETTINGS ниже);
+--   - изменённое значение становится переопределением поверх settings.ltx (gwd_companion_extended_common.
+--     set_setting_override: его видят setting / setting_bool всех модулей) и сразу перерисовывает плитки открытого
+--     меню (gwd_companion_extended_tiles.refresh). Ползунок применяется, когда его отпустили
+--     (IsItemDeactivatedAfterEdit), а не на каждом шаге: каждое новое значение - новая картинка в кэше превью движка
+--     до конца сессии (на DX11 - и файл на диске), промежуточные значения перетаскивания там не нужны;
+--   - «Сохранить» пишет переопределения в профиль пользователя (addons.user_data, файл FILE_NAME): они общие для всех
+--     сейвов и применяются при каждом запуске игры (register в on_load). Это настройка внешнего вида, а не прохождения:
+--     сейв (addons.state) для неё не годится - загрузка другого сейва откатывала бы вид плиток. Писать в файлы аддона
+--     нельзя без capability fs_write (и не нужно);
+--   - «Сбросить к settings.ltx» снимает все переопределения и удаляет сохранённый файл;
+--   - «Скопировать как ltx» кладёт строки «ключ = значение» всех настроек плиток в буфер обмена ОС
+--     (ui.SetClipboardText; на движке без неё - только поле) и показывает их в поле (выделить, Ctrl+C) - их
+--     разработчик вставляет в settings.ltx как новые умолчания.
+--
+-- draw - только UI и чтение: изменения (переопределения, перерисовка плиток, запись файла, открытие меню) идут через
+-- tool.defer - в начале следующего кадра, вне окна ImGui.
+
+local common = gwd_companion_extended_common
+local log = common.log
+
+-- id инструмента: префикс - id аддона
+TOOL_ID = "gwd_companion_extended_previews"
+
+-- Файл в папке аддона в профиле пользователя (addons.user_data): строки «ключ = значение», как в settings.ltx
+FILE_NAME = "tiles_preview.ltx"
+
+-- Ширина ключа в строках «Скопировать как ltx»: знак = в той же колонке, что в settings.ltx
+LTX_KEY_WIDTH = 70
+
+-- Как часто обновлять список напарников в окне, секунды реального времени
+COMPANIONS_POLL_SEC = 1
+
+-- Настройки плиток в окне, по порядку виджетов. kind - bool / int / float; def - умолчание кода (как в
+-- gwd_companion_extended_tiles); min / max - границы ползунка (значение вне них ползунок и файл не дают); step и
+-- format - округление float (так имена картинок в кэше превью и строки ltx не получают хвостов вида 0.6000000238).
+-- Подпись - строка st_gwd_ce_prev_<name>, подсказка - st_gwd_ce_prev_<name>_hint. group - раздел окна
+SETTINGS = {
+  {key = "tiles_show_visual", name = "show_visual", kind = "bool", def = true, group = "picture"},
+  {key = "tiles_preview_size", name = "size", kind = "int", def = 128, min = 32, max = 512, group = "picture"},
+  {key = "tiles_preview_fit", name = "fit", kind = "float", def = 0.6, min = 0.05, max = 1, step = 0.01,
+    format = "%.2f", group = "frame"},
+  {key = "tiles_preview_yaw", name = "yaw", kind = "int", def = 0, min = -180, max = 180, group = "frame"},
+  {key = "tiles_preview_pitch", name = "pitch", kind = "int", def = 0, min = -80, max = 80, group = "frame"},
+  {key = "tiles_preview_pan_y", name = "pan_y", kind = "float", def = 0, min = -1.5, max = 1.5, step = 0.01,
+    format = "%.2f", group = "frame"},
+  {key = "tiles_preview_distance", name = "distance", kind = "float", def = 0, min = -3, max = 3, step = 0.01,
+    format = "%.2f", group = "frame"}
+}
+
+local BY_KEY = {}
+for _, spec in ipairs(SETTINGS) do
+  BY_KEY[spec.key] = spec
+end
+
+-- Хранилище в профиле пользователя (addons.user_data) или nil - движок без него
+local store = nil
+
+-- Значения, сохранённые в файле (или загруженные из него): {[ключ] = значение}
+local saved = {}
+
+-- Значения виджетов окна: {[ключ] = значение}; ползунок меняет их на каждом шаге, переопределение - при отпускании
+local draft = {}
+
+-- Строки «Скопировать как ltx», пока они показаны; nil - скрыты
+local ltx_text = nil
+-- true - ltx_text сейчас в буфере обмена (строка «Скопировано в буфер обмена»); значения изменились - false
+local ltx_copied = false
+
+-- Последняя ошибка записи / удаления файла (текст причины) или nil
+local save_error = nil
+
+-- Снимок напарников для окна: {{name, visual}}; обновляется раз в COMPANIONS_POLL_SEC
+local companions = {}
+local companions_left = 0
+
+local function tr(id)
+  return game.translate_string(id)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Значения
+----------------------------------------------------------------------------------------------------------------------
+-- Значение к типу и границам настройки: bool - true / false (и строки "true" / "1" из файла); число - в границах,
+-- int - целое, float - округлено до step. nil - значение не годится
+function normalize(spec, v)
+  if spec.kind == "bool" then
+    if type(v) == "boolean" then
+      return v
+    end
+    if v == "true" or v == "1" then
+      return true
+    end
+    if v == "false" or v == "0" then
+      return false
+    end
+    return nil
+  end
+  v = tonumber(v)
+  if v == nil or v ~= v then
+    return nil
+  end
+  v = common.clamp(v, spec.min, spec.max)
+  if spec.kind == "int" then
+    return math.floor(v + 0.5)
+  end
+  return tonumber(string.format(spec.format, math.floor(v / spec.step + 0.5) * spec.step))
+end
+
+-- Значение из settings.ltx (без переопределений); нет строки - умолчание кода
+function ini_value(spec)
+  if spec.kind == "bool" then
+    return common.ini_setting_bool(spec.key, spec.def)
+  end
+  return common.ini_setting(spec.key, spec.def)
+end
+
+-- Значение, с которым работают плитки: переопределение или settings.ltx
+function effective(spec)
+  if spec.kind == "bool" then
+    return common.setting_bool(spec.key, spec.def)
+  end
+  return common.setting(spec.key, spec.def)
+end
+
+-- Текст значения для ltx: true / false, целое, float без лишних нулей (0.6, -1.0, 0.0)
+function value_text(spec, v)
+  if spec.kind == "bool" then
+    return v and "true" or "false"
+  end
+  if spec.kind == "int" then
+    return string.format("%d", math.floor(v + 0.5))
+  end
+  local s = string.format(spec.format, v)
+  s = s:gsub("0+$", "")
+  if s:sub(-1) == "." then
+    s = s .. "0"
+  end
+  return s
+end
+
+-- Поставить значение настройки: отличается от settings.ltx - переопределение, совпадает - переопределение снято.
+-- true - значение годится
+function apply(spec, v)
+  v = normalize(spec, v)
+  if v == nil then
+    return false
+  end
+  local ini = normalize(spec, ini_value(spec))
+  if v == ini then
+    common.set_setting_override(spec.key, nil)
+  else
+    common.set_setting_override(spec.key, v)
+  end
+  return true
+end
+
+-- Переопределения настроек плиток сейчас: {[ключ] = значение}
+function current_overrides()
+  local out = {}
+  for _, spec in ipairs(SETTINGS) do
+    local v = common.setting_override(spec.key)
+    if v ~= nil then
+      out[spec.key] = v
+    end
+  end
+  return out
+end
+
+-- Переопределения не совпадают с сохранёнными в файле. Без временных таблиц (current_overrides): unsaved зовётся из
+-- draw каждый кадр. В saved только ключи SETTINGS (parse_ltx пропускает чужие, save кладёт current_overrides)
+function unsaved()
+  for _, spec in ipairs(SETTINGS) do
+    if common.setting_override(spec.key) ~= saved[spec.key] then
+      return true
+    end
+  end
+  return false
+end
+
+-- Есть хотя бы одно переопределение настроек плиток (для draw: без временной таблицы)
+local function has_overrides()
+  for _, spec in ipairs(SETTINGS) do
+    if common.setting_override(spec.key) ~= nil then
+      return true
+    end
+  end
+  return false
+end
+
+-- Строки ltx: values = {[ключ] = значение}, по порядку SETTINGS, только ключи из values. Ключ дополнен пробелами до
+-- LTX_KEY_WIDTH - знак = в той же колонке, что в settings.ltx
+function ltx_lines(values)
+  local out = {}
+  for _, spec in ipairs(SETTINGS) do
+    local v = values[spec.key]
+    if v ~= nil then
+      out[#out + 1] = string.format("%-" .. LTX_KEY_WIDTH .. "s= %s", spec.key, value_text(spec, v))
+    end
+  end
+  return table.concat(out, "\n") .. "\n"
+end
+
+-- Все настройки плиток с текущими значениями (переопределение или settings.ltx) - для «Скопировать как ltx»
+function ltx_all()
+  local values = {}
+  for _, spec in ipairs(SETTINGS) do
+    values[spec.key] = normalize(spec, effective(spec))
+  end
+  return ltx_lines(values)
+end
+
+-- Разбор файла «ключ = значение»: комментарии от ";", неизвестные ключи и негодные значения пропускаются
+function parse_ltx(text)
+  local out = {}
+  if type(text) ~= "string" then
+    return out
+  end
+  for line in text:gmatch("[^\r\n]+") do
+    line = line:gsub(";.*$", "")
+    local key, value = line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+    local spec = key and BY_KEY[key]
+    if spec then
+      local v = normalize(spec, value)
+      if v ~= nil then
+        out[key] = v
+      end
+    end
+  end
+  return out
+end
+
+-- Значения виджетов - как у плиток сейчас
+function sync_draft()
+  for _, spec in ipairs(SETTINGS) do
+    draft[spec.key] = normalize(spec, effective(spec))
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Файл в профиле, сброс
+----------------------------------------------------------------------------------------------------------------------
+-- Загрузить сохранённые значения и поставить их переопределениями (on_load). Нет файла - ничего
+function load_saved()
+  saved = {}
+  if not store then
+    return 0
+  end
+  local text, why = store:read(FILE_NAME)
+  if not text then
+    if why ~= "not_found" then
+      common.warn("previews: %s not read (%s)", FILE_NAME, tostring(why))
+    end
+    return 0
+  end
+  saved = parse_ltx(text)
+  local n = 0
+  for key, v in pairs(saved) do
+    common.set_setting_override(key, v)
+    n = n + 1
+  end
+  log("previews: %d saved tile preview value(s) applied over settings.ltx", n)
+  return n
+end
+
+-- Записать переопределения в файл; переопределений нет - файл удаляется. true - записано
+function save()
+  save_error = nil
+  if not store then
+    return false
+  end
+  local values = current_overrides()
+  if next(values) == nil then
+    local ok, why = store:remove(FILE_NAME)
+    if not ok and why ~= "not_found" then
+      save_error = tostring(why)
+      common.warn("previews: %s not removed (%s)", FILE_NAME, save_error)
+      return false
+    end
+    saved = {}
+    if ok then
+      log("previews: no overrides - %s removed", FILE_NAME)
+    end
+    return true
+  end
+  local header = "; gwd_companion_extended: tile preview values over settings.ltx ([gwd_ce_settings]),\n" ..
+    "; written by the ImGui tool " .. TOOL_ID .. "\n"
+  local ok, why = store:write(FILE_NAME, header .. ltx_lines(values))
+  if not ok then
+    save_error = tostring(why)
+    common.warn("previews: %s not written (%s)", FILE_NAME, save_error)
+    return false
+  end
+  saved = values
+  log("previews: %s written", FILE_NAME)
+  return true
+end
+
+-- Снять все переопределения плиток и удалить сохранённый файл: плитки снова берут settings.ltx
+function reset()
+  for _, spec in ipairs(SETTINGS) do
+    common.set_setting_override(spec.key, nil)
+  end
+  save()
+  sync_draft()
+end
+
+-- Строки «Скопировать как ltx» после изменения значений (если показаны) и перерисовка плиток открытого меню
+local function changed()
+  if ltx_text then
+    ltx_text = ltx_all()
+    ltx_copied = false -- в буфере обмена остались старые строки
+  end
+  gwd_companion_extended_tiles.refresh()
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Окно
+----------------------------------------------------------------------------------------------------------------------
+-- Снимок напарников: имя и модель (у офлайн-бойца модели нет - в плитке портрет)
+local function snapshot()
+  companions = {}
+  local ids = addons.companions and addons.companions.list()
+  local sim = alife()
+  if type(ids) ~= "table" or not sim then
+    return
+  end
+  for i = 1, #ids do
+    local id = ids[i]
+    local st = db.storage[id]
+    local npc = st and st.object
+    local se = sim:object(id)
+    local name, visual = nil, nil
+    if npc then
+      if npc:alive() then
+        name = npc:character_name()
+        visual = npc.get_visual_name and npc:get_visual_name() or nil
+      end
+    elseif se and se.alive and se:alive() then
+      name = se.character_name and se:character_name() or tostring(id)
+    end
+    if name then
+      companions[#companions + 1] = {name = name, visual = visual}
+    end
+  end
+end
+
+-- Значение отпустили (или флажок нажат): переопределение и перерисовка плиток - в следующем кадре, вне окна ImGui
+local function commit(tool, spec)
+  local v = draft[spec.key]
+  tool.defer(function()
+    apply(spec, v)
+    draft[spec.key] = normalize(spec, effective(spec))
+    changed()
+  end)
+end
+
+-- Виджет одной настройки: подпись (со звёздочкой, если значение своё, не из settings.ltx), подсказка с её значением
+-- в settings.ltx. ID виджета - часть после ### (не зависит от языка и звёздочки)
+local function setting_widget(ui, tool, spec)
+  local label = tr("st_gwd_ce_prev_" .. spec.name)
+  if common.setting_override(spec.key) ~= nil then
+    label = label .. " *"
+  end
+  label = label .. "###gwd_ce_prev_" .. spec.name
+  local v = draft[spec.key]
+  if spec.kind == "bool" then
+    local pressed
+    v, pressed = ui.Checkbox(label, v)
+    draft[spec.key] = v
+    if pressed then
+      commit(tool, spec)
+    end
+  else
+    if spec.kind == "int" then
+      v = ui.SliderInt(label, v, spec.min, spec.max, "%d", ui.SliderFlags.AlwaysClamp)
+    else
+      v = ui.SliderFloat(label, v, spec.min, spec.max, spec.format, ui.SliderFlags.AlwaysClamp)
+    end
+    draft[spec.key] = v
+    if ui.IsItemDeactivatedAfterEdit() then
+      commit(tool, spec)
+    end
+  end
+  ui.SetItemTooltip(tr("st_gwd_ce_prev_" .. spec.name .. "_hint") .. "\n\n" ..
+    string.format(tr("st_gwd_ce_prev_ini_value"), value_text(spec, normalize(spec, ini_value(spec)))))
+end
+
+-- Виджеты раздела group
+local function group_widgets(ui, tool, group)
+  for _, spec in ipairs(SETTINGS) do
+    if spec.group == group then
+      setting_widget(ui, tool, spec)
+    end
+  end
+end
+
+-- Строка состояния значений
+local function status_line(ui)
+  if save_error then
+    ui.TextColored(0xFFE06060, string.format(tr("st_gwd_ce_prev_save_failed"), save_error))
+  elseif unsaved() then
+    ui.TextColored(0xFFE0C060, tr("st_gwd_ce_prev_state_unsaved"))
+  elseif next(saved) ~= nil then
+    ui.Text(tr("st_gwd_ce_prev_state_saved"))
+  else
+    ui.TextDisabled(tr("st_gwd_ce_prev_state_ini"))
+  end
+  if not store then
+    ui.TextDisabled(tr("st_gwd_ce_prev_no_store"))
+  end
+end
+
+-- Кнопки «Сбросить», «Сохранить», «Скопировать как ltx» и строки ltx
+local function value_buttons(ui, tool)
+  local has_values = has_overrides() or next(saved) ~= nil
+  ui.BeginDisabled(not has_values)
+  if ui.Button(tr("st_gwd_ce_prev_reset") .. "###gwd_ce_prev_reset") then
+    tool.defer(function()
+      reset()
+      changed()
+    end)
+  end
+  ui.SetItemTooltip(tr("st_gwd_ce_prev_reset_hint"))
+  ui.EndDisabled()
+  ui.SameLine()
+  ui.BeginDisabled(store == nil or not unsaved())
+  if ui.Button(tr("st_gwd_ce_prev_save") .. "###gwd_ce_prev_save") then
+    tool.defer(save)
+  end
+  ui.SetItemTooltip(tr("st_gwd_ce_prev_save_hint"))
+  ui.EndDisabled()
+  ui.SameLine()
+  if ui.Button(tr("st_gwd_ce_prev_copy") .. "###gwd_ce_prev_copy") then
+    ltx_text = ltx_all()
+    -- Буфер обмена ОС: ui.SetClipboardText есть в движке после этапа 3 плана 20 (только запись). На движке без неё
+    -- строки только показываются в поле ниже - их выделяют и копируют Ctrl+C
+    if ui.SetClipboardText then
+      ui.SetClipboardText(ltx_text)
+      ltx_copied = true
+    end
+  end
+  ui.SetItemTooltip(tr("st_gwd_ce_prev_copy_hint"))
+  if ltx_text then
+    if ltx_copied then
+      ui.TextColored(0xFF60E060, tr("st_gwd_ce_prev_copied"))
+    end
+    ui.TextDisabled(tr("st_gwd_ce_prev_ltx_label"))
+    local h = ui.GetTextLineHeight() * (#SETTINGS + 2)
+    ui.InputTextMultiline("##gwd_ce_prev_ltx", ltx_text, nil, 640, h, ui.InputTextFlags.ReadOnly)
+    if ui.Button(tr("st_gwd_ce_prev_hide_ltx") .. "###gwd_ce_prev_hide_ltx") then
+      ltx_text = nil
+      ltx_copied = false
+    end
+  end
+end
+
+-- Открыть / закрыть меню команд (как средняя кнопка мыши: ui_addon_companion_quick_menu.on_key_press базы)
+local function toggle_menu()
+  if db.actor and ui_addon_companion_quick_menu and ui_addon_companion_quick_menu.on_key_press and DIK_keys then
+    ui_addon_companion_quick_menu.on_key_press(DIK_keys.MOUSE_3)
+  end
+end
+
+-- Раздел «Напарники»: кнопка меню команд и список бойцов с их моделями
+local function companions_section(ui, tool)
+  if not tool.in_game then
+    ui.TextDisabled(tr("st_gwd_ce_prev_no_game"))
+    return
+  end
+  companions_left = companions_left - (tool.dt or 0)
+  if tool.first or companions_left <= 0 then
+    snapshot()
+    companions_left = COMPANIONS_POLL_SEC
+  end
+  local tiles = gwd_companion_extended_tiles
+  local open = tiles.is_menu_open()
+  ui.BeginDisabled(#companions == 0 and not open)
+  if ui.Button(tr(open and "st_gwd_ce_prev_close_menu" or "st_gwd_ce_prev_open_menu") .. "###gwd_ce_prev_menu") then
+    tool.defer(toggle_menu)
+  end
+  ui.SetItemTooltip(tr("st_gwd_ce_prev_menu_hint"))
+  ui.EndDisabled()
+  if open then
+    ui.SameLine()
+    ui.TextDisabled(string.format(tr("st_gwd_ce_prev_tiles_count"), tiles.count()))
+  end
+  if #companions == 0 then
+    ui.TextDisabled(tr("st_gwd_ce_prev_no_companions"))
+    return
+  end
+  if ui.BeginTable("##gwd_ce_prev_companions", 2, bit.bor(ui.TableFlags.Borders, ui.TableFlags.RowBg)) then
+    ui.TableSetupColumn(tr("st_gwd_ce_prev_col_name"))
+    ui.TableSetupColumn(tr("st_gwd_ce_prev_col_visual"))
+    ui.TableHeadersRow()
+    for i = 1, #companions do
+      local row = companions[i]
+      ui.TableNextRow()
+      ui.TableNextColumn()
+      ui.Text(row.name)
+      ui.TableNextColumn()
+      if row.visual then
+        ui.Text(row.visual)
+      else
+        ui.TextDisabled(tr("st_gwd_ce_prev_offline"))
+      end
+    end
+    ui.EndTable()
+  end
+end
+
+-- draw(ui, tool): содержимое окна, каждый кадр, пока оно открыто
+function draw(ui, tool)
+  if tool.first then
+    sync_draft()
+  end
+  ui.PushItemWidth(260)
+  ui.SeparatorText(tr("st_gwd_ce_prev_sec_picture"))
+  group_widgets(ui, tool, "picture")
+  if not (level.ui_preview_supported and level.ui_preview_supported()) then
+    ui.TextDisabled(tr("st_gwd_ce_prev_no_render"))
+  end
+  ui.SeparatorText(tr("st_gwd_ce_prev_sec_frame"))
+  group_widgets(ui, tool, "frame")
+  if level.ui_preview_fit == nil then
+    ui.TextDisabled(tr("st_gwd_ce_prev_legacy"))
+  end
+  ui.PopItemWidth()
+  ui.PushTextWrapPos(640)
+  ui.TextDisabled(tr("st_gwd_ce_prev_apply_note"))
+  ui.PopTextWrapPos()
+  ui.SeparatorText(tr("st_gwd_ce_prev_sec_values"))
+  status_line(ui)
+  value_buttons(ui, tool)
+  ui.SeparatorText(tr("st_gwd_ce_prev_sec_companions"))
+  companions_section(ui, tool)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Регистрация
+----------------------------------------------------------------------------------------------------------------------
+-- Из on_load точки входа (gwd_companion_extended_main), в каждом Lua-состоянии: сохранённые значения - поверх
+-- settings.ltx (и без ImGui), инструмент - только если движок умеет ImGui-инструменты. addon_reload и новое
+-- Lua-состояние снимают инструмент сами, on_load регистрирует его снова. true - инструмент зарегистрирован
+function register(ctx)
+  local id = ctx and ctx.id or common.ADDON_ID
+  store = nil
+  if addons.user_data then
+    -- не хвостовой вызов: владельца папки движок ищет по модулю на стеке (этот модуль аддона); id - явно
+    local s, err = addons.user_data(id)
+    store = s
+    if not s then
+      log("previews: no user data (%s) - the values are not saved", tostring(err))
+    end
+  end
+  load_saved()
+  -- Признак движка с ImGui-инструментами - imgui_editor_state() ("hidden" / "full" / "light"; старый движок - false,
+  -- "not supported"), а не imgui_available(): при консоли addon_imgui_tools 0 он false, но регистрация работает, и
+  -- без неё окно не появилось бы до следующего on_load, когда игрок включит консоль обратно
+  if not (addons.register_imgui_tool and addons.imgui_editor_state and addons.imgui_editor_state()) then
+    log("previews: the engine has no ImGui tools of the addons - no tool")
+    return false
+  end
+  local ok, why = addons.register_imgui_tool{
+    id = TOOL_ID,
+    title = "st_gwd_ce_prev_tool",
+    menu = "ui_mm_gwd_companion_extended",
+    tooltip = "st_gwd_ce_prev_tool_hint",
+    draw = draw,
+    on_open = function(tool)
+      sync_draft()
+      companions_left = 0
+    end,
+    flags = {auto_resize = true},
+    pos = {60, 60}
+  }
+  if not ok then
+    common.warn("previews: ImGui tool not registered (%s)", tostring(why))
+    return false
+  end
+  log("previews: ImGui tool %s registered", TOOL_ID)
+  return true
+end

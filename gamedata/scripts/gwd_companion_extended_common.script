@@ -34,8 +34,37 @@ end
 ----------------------------------------------------------------------------------------------------------------------
 -- Настройки и опции
 ----------------------------------------------------------------------------------------------------------------------
--- Число из [gwd_ce_settings]; нет строки - умолчание из кода (такое же, как в settings.ltx)
-function setting(key, def)
+-- Переопределения настроек поверх settings.ltx: [ключ] = число / true-false / строка. Их ставит инструмент «Превью
+-- напарников» (gwd_companion_extended_previews: окно редактора F10, сохранение в профиле пользователя). setting /
+-- setting_bool / setting_string берут значение отсюда, если оно есть и нужного типа; ini_setting* - всегда settings.ltx
+local overrides = {}
+
+-- Переопределение ключа (nil - нет)
+function setting_override(key)
+  return overrides[key]
+end
+
+-- Поставить переопределение; value = nil - снять
+function set_setting_override(key, value)
+  overrides[key] = value
+end
+
+-- Снять все переопределения
+function clear_setting_overrides()
+  overrides = {}
+end
+
+-- Копия всех переопределений: {[ключ] = значение}
+function setting_overrides()
+  local out = {}
+  for k, v in pairs(overrides) do
+    out[k] = v
+  end
+  return out
+end
+
+-- Число из [gwd_ce_settings] без переопределений; нет строки - умолчание из кода
+function ini_setting(key, def)
   local v = system_ini():r_float_ex(SETTINGS_SECTION, key)
   if v == nil then
     return def
@@ -43,18 +72,40 @@ function setting(key, def)
   return v
 end
 
--- Строка из [gwd_ce_settings]
-function setting_string(key, def)
-  return system_ini():r_string_ex(SETTINGS_SECTION, key) or def
-end
-
--- true / false из [gwd_ce_settings]
-function setting_bool(key, def)
+-- true / false из [gwd_ce_settings] без переопределений
+function ini_setting_bool(key, def)
   local v = system_ini():r_bool_ex(SETTINGS_SECTION, key, def)
   if v == nil then
     return def
   end
   return v
+end
+
+-- Число из [gwd_ce_settings] (или его переопределение); нет строки - умолчание из кода (такое же, как в settings.ltx)
+function setting(key, def)
+  local o = overrides[key]
+  if type(o) == "number" then
+    return o
+  end
+  return ini_setting(key, def)
+end
+
+-- Строка из [gwd_ce_settings] (или её переопределение)
+function setting_string(key, def)
+  local o = overrides[key]
+  if type(o) == "string" then
+    return o
+  end
+  return system_ini():r_string_ex(SETTINGS_SECTION, key) or def
+end
+
+-- true / false из [gwd_ce_settings] (или переопределение)
+function setting_bool(key, def)
+  local o = overrides[key]
+  if type(o) == "boolean" then
+    return o
+  end
+  return ini_setting_bool(key, def)
 end
 
 -- Значение опции окна настроек; опция не зарегистрирована (старое состояние) - умолчание

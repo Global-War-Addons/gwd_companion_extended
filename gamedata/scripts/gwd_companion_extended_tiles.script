@@ -18,8 +18,17 @@
 -- refreshed from update(), which gwd_companion_extended_main calls on actor_on_update while the menu is open. The
 -- state is dropped when the menu closes (the hook on CloseTheMenu), so update() never touches a dead menu.
 --
--- Layout is in the menu window coordinates (1024x768 stretched to the screen): the row is centered at the top and at
--- most ROW_MAX_W wide, so it stays between the addon columns of the menu (x 242..782) and never overlaps them.
+-- The preview settings can be tuned in the game: the ImGui tool "Companion previews" (editor F10 -> Addons,
+-- gwd_companion_extended_previews) puts overrides over settings.ltx (gwd_companion_extended_common.setting) and calls
+-- refresh(), which makes the pictures of the open menu again.
+--
+-- Layout (layout(), the constants below) is in the menu window coordinates (1024x768 stretched to the screen along each
+-- axis, so it is the same on 4:3 and on a wide screen): two blocks of GRID_COLS x GRID_ROWS full-size tiles centered
+-- on x - the top block pressed to the top edge (rows grow down), the bottom block pressed to the bottom edge (rows grow
+-- up), between the addon columns of the menu (x 242..782) and off the base buttons (y 283..476). The tiles are sorted
+-- by health (the most wounded first, equal health - the order of addons.companions.list()) once, when the menu is
+-- built: they do not jump while it is open. The top block takes the first GRID_COLS x GRID_ROWS tiles, the bottom block
+-- the next ones; tiles over MAX_TILES are not shown. A row that is not full is centered.
 
 local common = gwd_companion_extended_common
 local log = common.log
@@ -31,12 +40,25 @@ local PICTURE_H = 44
 local PICTURE_INSET = 4
 local BAR_H = 7
 local BAR_INSET = 4
-local TILE_STEP = TILE_W + 8
+local TILE_STEP = TILE_W + 8 -- along x: 6 columns = 480 wide, x 272..752 (the tiles 276..748)
+local TILE_STEP_Y = TILE_H + 8 -- along y: 3 rows = 202 high
 
--- Row at the top of the screen: centered on x, at most ROW_MAX_W wide
-local ROW_Y = 12
-local ROW_CENTER_X = 512
-local ROW_MAX_W = 500
+-- Blocks of tiles (window coordinates). The size of the tile is never changed: the frame of the model picture and its
+-- cache (picture_frame, tiles_preview_*) depend on it. The vertical step is shrunk only when a block does not fit
+-- between the screen edge and the base buttons (not with the default constants: the top block is y 12..214, the bottom
+-- block y 558..760)
+local GRID_COLS = 6
+local GRID_ROWS = 3
+local GRID_CENTER_X = 512
+local TOP_Y = 12 -- the top edge of the top block
+local BOTTOM_Y = 760 -- the bottom edge of the bottom block (8 above the bottom of the window)
+-- The base buttons of the menu (ui_addon_companions_context_menu.xml: lootCorpses y 283, far_close y 433 + 43) and the
+-- least gap between them and a block
+local MENU_TOP = 283
+local MENU_BOTTOM = 476
+local MENU_GAP = 16
+-- Tiles shown at most (both blocks); the rest are not shown
+MAX_TILES = GRID_COLS * GRID_ROWS * 2
 
 -- The plate of the command buttons: the texture and the slice of gw_addon_button in ui_addon_companions_context_menu.xml
 -- (<texture x="0" y="42" width="247" height="43">ui\ui_addon_companion_menu</texture>), stretched to the tile
@@ -60,10 +82,14 @@ local UI_ASPECT = 1024 / 768
 local LEGACY_PAN_Y = 0.5
 local LEGACY_DISTANCE = 1.7
 
--- Tiles of the open menu: {size, yaw, pitch, fit, pan_y, distance, aspect, tex_w, tex_h, ui_kx, poll_at,
--- items = {{id, pic, fill, x, y, w, visual, icon, thumb_done}}}; nil - the menu is closed. Only the statics are kept:
--- the member itself is looked up again on every update (no stale object references)
+-- Tiles of the open menu: {wnd, pic_w, pic_h, use_visual, size, yaw, pitch, fit, pan_y, distance, aspect, tex_w,
+-- tex_h, ui_kx, poll_at, items = {{id, pic, fill, x, y, w, visual, thumb_done, pic_x, pic_y, pic_w, pic_h}}}; nil - no
+-- tiles (the menu is closed or there are no living companions). Only the statics are kept: the member itself is
+-- looked up again on every update (no stale object references)
 local tiles = nil
+
+-- The quick command menu is open (its hooks InitControls / CloseTheMenu), with or without tiles
+local menu_open = false
 
 -- How much wider a window unit along x is on the screen than along y: 1 on 4:3, 4/3 on 16:9
 function ui_x_stretch(screen_w, screen_h)
@@ -104,6 +130,55 @@ function fit_rect(pic_x, pic_y, pic_w, pic_h, tex_w, tex_h, ui_kx)
   local x = pic_x + math.floor((pic_w - w) / 2)
   local y = pic_y + math.floor((pic_h - h) / 2)
   return x, y, w, h
+end
+
+-- The vertical step of a block in a zone zone_h high (window units): TILE_STEP_Y, or less when GRID_ROWS rows do not fit
+-- (never less than the tile height - the tiles do not overlap)
+local function block_step_y(zone_h)
+  if GRID_ROWS < 2 then
+    return TILE_STEP_Y
+  end
+  local step = math.floor((zone_h - TILE_H) / (GRID_ROWS - 1))
+  if step > TILE_STEP_Y then
+    step = TILE_STEP_Y
+  end
+  if step < TILE_H then
+    step = TILE_H
+  end
+  return step
+end
+
+-- Positions of n tiles (the top-left corners of the plates, window coordinates): {{x, y}...} for min(n, MAX_TILES)
+-- tiles and the number of tiles not shown. Tiles 1..GRID_COLS x GRID_ROWS - the top block (row 1 at TOP_Y, rows grow
+-- down), the next ones - the bottom block (row 1 at the bottom edge BOTTOM_Y, rows grow up, so a block that is not
+-- full stands at the screen edge); in a row - left to right, a row that is not full is centered on GRID_CENTER_X
+function layout(n)
+  local per_block = GRID_COLS * GRID_ROWS
+  local shown = n
+  if shown > MAX_TILES then
+    shown = MAX_TILES
+  end
+  local top_step = block_step_y(MENU_TOP - MENU_GAP - TOP_Y)
+  local bottom_step = block_step_y(BOTTOM_Y - MENU_BOTTOM - MENU_GAP)
+  local out = {}
+  for i = 1, shown do
+    local bottom = i > per_block
+    local j = bottom and i - per_block - 1 or i - 1
+    local in_block = bottom and shown - per_block or math.min(shown, per_block)
+    local row = math.floor(j / GRID_COLS)
+    local col = j % GRID_COLS
+    local in_row = math.min(GRID_COLS, in_block - row * GRID_COLS)
+    local x0 = GRID_CENTER_X - math.floor(in_row * TILE_STEP / 2)
+    local x = x0 + col * TILE_STEP + math.floor((TILE_STEP - TILE_W) / 2)
+    local y
+    if bottom then
+      y = BOTTOM_Y - TILE_H - row * bottom_step
+    else
+      y = TOP_Y + row * top_step
+    end
+    out[i] = {x = x, y = y}
+  end
+  return out, n - shown
 end
 
 -- Health bar color: green at full health, red at empty
@@ -228,6 +303,47 @@ local function apply_framing(on)
   end
 end
 
+-- The picture static of a tile: the portrait icon of the member or a dark plate when there is no icon (the model
+-- picture replaces its texture in update() when it is rendered)
+local function make_picture(wnd, id, x, y, w, h)
+  local icon = member_icon(id)
+  return make_static(wnd, x, y, w, h, icon or BAR_TEXTURE, icon and nil or GetARGB(255, 30, 34, 30))
+end
+
+-- The preview parameters of the tiles for the picture area pic_w x pic_h (window units): the settings of
+-- [gwd_ce_settings] (with the overrides of the Companion previews tool, gwd_companion_extended_common.setting) and the
+-- frame of the engine. The engine with level.ui_preview_fit fits the top part of the model box of tiles_preview_fit of
+-- its height (the head down; 1 - the whole model) in the frame; pan (positive - the view up, the model lower in the
+-- picture) and distance (positive - farther, the model smaller) are small adjustments on top, meters. An older engine
+-- frames by the box radius: the legacy pan / distance show the head and the torso
+function preview_params(pic_w, pic_h)
+  local size = math.floor(common.setting("tiles_preview_size", 128))
+  size = common.clamp(size, 32, 512)
+  local fit_engine = level.ui_preview_fit ~= nil
+  local pan_y = common.setting("tiles_preview_pan_y", 0)
+  local distance = common.setting("tiles_preview_distance", 0)
+  if not fit_engine then
+    pan_y = pan_y + LEGACY_PAN_Y
+    distance = distance + LEGACY_DISTANCE
+  end
+  local dev = device()
+  local ui_kx = ui_x_stretch(dev.width, dev.height)
+  local aspect, tex_w, tex_h = picture_frame(size, pic_w, pic_h, ui_kx, fit_engine)
+  return {
+    use_visual = visual_mode(),
+    size = size,
+    yaw = common.setting("tiles_preview_yaw", 0),
+    pitch = common.setting("tiles_preview_pitch", 0),
+    fit = common.clamp(common.setting("tiles_preview_fit", 0.6), 0.05, 1),
+    pan_y = pan_y,
+    distance = distance,
+    aspect = aspect,
+    tex_w = tex_w,
+    tex_h = tex_h,
+    ui_kx = ui_kx
+  }
+end
+
 -- Drop the state of the open menu (the statics die with its window)
 function hide()
   if not tiles then
@@ -235,6 +351,16 @@ function hide()
   end
   tiles = nil
   log("tiles: hidden")
+end
+
+-- The quick command menu is open now (the Companion previews tool shows "open" / "close" by it)
+function is_menu_open()
+  return menu_open
+end
+
+-- The tiles are shown now: the number of tiles, 0 - none
+function count()
+  return tiles and #tiles.items or 0
 end
 
 -- Refresh the model pictures and the health bars (actor_on_update while the menu is open)
@@ -272,75 +398,66 @@ function update()
   end
 end
 
--- Build the tiles row in the menu window: one tile per living member of every companion squad
+-- The living members of the list ids sorted by health: the most wounded first, equal health - the order of ids (a
+-- stable sort by the pair health, index). Returns {id...}
+function sorted_members(ids)
+  local list = {}
+  for i = 1, #ids do
+    local ratio = member_ratio(ids[i])
+    if ratio > 0 then
+      list[#list + 1] = {id = ids[i], ratio = ratio, index = i}
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.ratio ~= b.ratio then
+      return a.ratio < b.ratio
+    end
+    return a.index < b.index
+  end)
+  local out = {}
+  for i = 1, #list do
+    out[i] = list[i].id
+  end
+  return out
+end
+
+-- Build the tiles in the menu window: one tile per living member of every companion squad, the most wounded first
+-- (sorted once here: the tiles keep their places while the menu is open), in the blocks of layout()
 function build(wnd)
   hide()
   local ids = addons.companions.list()
   if type(ids) ~= "table" or #ids == 0 then
     return
   end
-  local members = {}
-  for i = 1, #ids do
-    if member_ratio(ids[i]) > 0 then
-      members[#members + 1] = ids[i]
-    end
-  end
+  local members = sorted_members(ids)
   if #members == 0 then
     log("tiles: no living companions - no tiles")
     return
   end
-  local use_visual = visual_mode()
-  local size = math.floor(common.setting("tiles_preview_size", 128))
-  size = common.clamp(size, 32, 512)
-  local yaw = common.setting("tiles_preview_yaw", 0)
-  local pitch = common.setting("tiles_preview_pitch", 0)
-  -- framing of the model picture. The engine with level.ui_preview_fit fits the top part of the model box of
-  -- tiles_preview_fit of its height (the head down; 1 - the whole model) in the frame; pan (positive - the view up,
-  -- the model lower in the picture) and distance (positive - farther, the model smaller) are small adjustments on
-  -- top, meters. An older engine frames by the box radius: the legacy pan / distance show the head and the torso
-  local fit_engine = level.ui_preview_fit ~= nil
-  local fit = common.clamp(common.setting("tiles_preview_fit", 0.6), 0.05, 1)
-  local pan_y = common.setting("tiles_preview_pan_y", 0)
-  local distance = common.setting("tiles_preview_distance", 0)
-  if not fit_engine then
-    pan_y = pan_y + LEGACY_PAN_Y
-    distance = distance + LEGACY_DISTANCE
-  end
-  local dev = device()
-  local ui_kx = ui_x_stretch(dev.width, dev.height)
-  -- the row is centered and compressed to fit between the menu columns
-  local n = #members
-  local step = TILE_STEP
-  if n * step > ROW_MAX_W then
-    step = math.floor(ROW_MAX_W / n)
-  end
-  local tile_w = step - 8
-  if tile_w > TILE_W then
-    tile_w = TILE_W
-  end
-  if tile_w < 24 then
-    tile_w = 24
-  end
+  local pos, cut = layout(#members)
+  local n = #pos
   -- the picture fills the tile inside the insets; the frame of the model picture takes the on-screen proportions of
   -- the area (picture_frame), the framing is set around each batch of thumbnail calls (apply_framing in update())
+  local tile_w = TILE_W
   local pic_w = tile_w - PICTURE_INSET * 2
   local pic_h = PICTURE_H
-  local aspect, tex_w, tex_h = picture_frame(size, pic_w, pic_h, ui_kx, fit_engine)
-  local x0 = ROW_CENTER_X - math.floor(step * n / 2)
-  local bar_y = ROW_Y + TILE_H - BAR_H - BAR_INSET
   local bar_w = tile_w - BAR_INSET * 2
-  local state = {size = size, yaw = yaw, pitch = pitch, fit = fit, pan_y = pan_y, distance = distance,
-    aspect = aspect, tex_w = tex_w, tex_h = tex_h, ui_kx = ui_kx, poll_at = false, items = {}}
+  local state = preview_params(pic_w, pic_h)
+  local use_visual = state.use_visual
+  state.wnd = wnd
+  state.pic_w = pic_w
+  state.pic_h = pic_h
+  state.poll_at = false
+  state.items = {}
   for i = 1, n do
     local id = members[i]
-    local x = x0 + (i - 1) * step + math.floor((step - tile_w) / 2)
+    local x, y = pos[i].x, pos[i].y
+    local bar_y = y + TILE_H - BAR_H - BAR_INSET
     -- the plate of the command buttons under the picture and the bar
-    make_static(wnd, x, ROW_Y, tile_w, TILE_H, BUTTON_TEXTURE, nil, BUTTON_TEX_RECT)
+    make_static(wnd, x, y, tile_w, TILE_H, BUTTON_TEXTURE, nil, BUTTON_TEX_RECT)
     -- the picture: the model visual (the icon until it is rendered) or the icon; a dark plate when there is no icon
-    local icon = member_icon(id)
-    local px, py = x + PICTURE_INSET, ROW_Y + PICTURE_INSET
-    local pic = make_static(wnd, px, py, pic_w, pic_h,
-      icon or BAR_TEXTURE, icon and nil or GetARGB(255, 30, 34, 30))
+    local px, py = x + PICTURE_INSET, y + PICTURE_INSET
+    local pic = make_picture(wnd, id, px, py, pic_w, pic_h)
     local visual = use_visual and member_visual(id) or nil
     -- health bar: dark track and a colored fill (resized in update())
     local bx = x + BAR_INSET
@@ -353,15 +470,48 @@ function build(wnd)
   tiles = state
   update()
   log("tiles: %d companion tile(s) built (%s)", n, use_visual and "model visuals" or "portrait icons")
+  if cut > 0 then
+    log("tiles: no room for %d more companion(s) (at most %d tiles) - not shown", cut, MAX_TILES)
+  end
+end
+
+-- The preview settings changed (the Companion previews tool, through tool.defer - outside of the UI walk): the
+-- pictures of the open menu are made again with the new parameters. The picture static of each tile is replaced by a
+-- new one (DetachChild frees the old one, SetAutoDelete): the texture rect of a static is not reset by InitTexture, a
+-- fresh static shows the icon right. The new parameters give new preview names (yaw, pitch, size, frame, framing and
+-- fit are the cache key of the engine), so the pictures are rendered again. No tiles - nothing to do (the next menu
+-- reads the settings anyway)
+function refresh()
+  if not tiles then
+    return false
+  end
+  local params = preview_params(tiles.pic_w, tiles.pic_h)
+  for k, v in pairs(params) do
+    tiles[k] = v
+  end
+  local wnd = tiles.wnd
+  for i = 1, #tiles.items do
+    local item = tiles.items[i]
+    wnd:DetachChild(item.pic)
+    item.pic = make_picture(wnd, item.id, item.pic_x, item.pic_y, item.pic_w, item.pic_h)
+    item.visual = params.use_visual and member_visual(item.id) or nil
+    item.thumb_done = false
+  end
+  tiles.poll_at = false
+  update()
+  log("tiles: refreshed with new preview settings (%s)", params.use_visual and "model visuals" or "portrait icons")
+  return true
 end
 
 -- Hooks of the quick command menu: build the tiles when its window is ready and drop them when it closes. Called
 -- from gwd_companion_extended_main.on_load (the hook owner is the addon of the current on_load)
 function register()
   addons.hook_after("ui_addon_companion_quick_menu.addonCompanionsContextMenu.InitControls", function(result, menu)
+    menu_open = true
     build(menu)
   end)
   addons.hook_after("ui_addon_companion_quick_menu.addonCompanionsContextMenu.CloseTheMenu", function(result, menu)
+    menu_open = false
     hide()
   end)
 end

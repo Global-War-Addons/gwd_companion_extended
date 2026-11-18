@@ -24,12 +24,42 @@ portrait; `tiles_show_visual = false` - always the portrait). The health is refr
 fighters and those who left the squad are not shown. Tiles are informational only - they are not clickable and do not
 interfere with the buttons of the menu. They appear and disappear with it.
 
+Layout: the tiles are always full size, in two blocks of 6 columns x 3 rows centered on the screen - between the
+columns of the addon buttons and off the command buttons. The first 18 are in the top block at the top edge of the
+screen (left to right, top to bottom), the next 18 in the bottom block at the bottom edge (the first row of the bottom
+block at the very edge, the next ones above it). A row that is not full is centered. The order: the wounded first (by
+the share of health, equal health - the order of the companion list); it is set when the menu opens, while the menu
+is open the tiles do not move - only the health bars change. Over 36 fighters - the rest (the healthiest) are not
+shown.
+
 Model framing: waist up with the head by default (`tiles_preview_fit = 0.6`; `1` - the whole model). The engine places
 the camera by the skeleton bones (the top above the head bone, the bottom at the feet): every fighter stands the same
 in the frame, a backpack or a weapon does not shift it. The frame has the proportions of the tile picture on the
 screen - the model is not stretched on 4:3 or on a wide screen. `tiles_preview_pan_y` and `tiles_preview_distance` are small adjustments in
 meters (`0` by default). The fit mode needs an engine with `level.ui_preview_fit`; an older engine shows a square
 picture, undistorted.
+
+### Tuning on the fly: the "Companion previews" tool
+
+Editor F10 → menu "Addons" → "Extended companions" → "Companion previews" (present when the game build has the ImGui
+tools of the addons; without them the addon works as before). The window has all the picture settings of the tiles:
+model or portrait, texture size, part of the model in the frame, camera yaw and pitch, vertical frame shift and distance
+adjustment (each field has a tooltip, with the value from `settings.ltx`). A change redraws the tiles of the open
+command menu at once (a slider applies when released); your own values are marked with "*". The "Open the command
+menu" button opens the menu as the middle mouse button does; F10 makes the window transparent, and the menu with the
+tiles is fully visible.
+
+- **"Save"** writes your values into the user profile (`addons.user_data`, the file `tiles_preview.ltx` in
+  `%APPDATA%\com.ruut.stalker\game\addons\gwd_companion_extended\`). They are shared by all the saves and applied on
+  every game start, over `settings.ltx`. Without "Save" the changes live until a save is loaded or the game is closed.
+- **"Reset to settings.ltx"** removes all your values and deletes the file.
+- **"Copy as ltx"** puts the `key = value` lines of all the tile settings to the clipboard (the line "Copied to the
+  clipboard") and shows them in a field, to paste into the `[gwd_ce_settings]` section of `settings.ltx` as the new
+  defaults. On a build of the game without the clipboard in ImGui tools the lines are only in the field - select them,
+  Ctrl+C.
+
+Each new value is a new picture in the preview cache of the engine until the game is closed (on DX11 - a file in
+`appdata\cached_dyn_textures` too), so the intermediate values of a dragged slider are not rendered.
 
 ## Selling the loot: how to play
 
@@ -177,13 +207,11 @@ phrase "Let's swap some stuff." opens the exchange as before.
   companion writes it in the PDA. Other properties of artefacts (healing, radiation, weight, stamina) do not act on the
   companion: an NPC has no radiation and stamina, and the pluses without the minuses would break the balance.
 - **Weapons.** The companion fights with the weapons of the slots 2 and 3 — what the player gave him — and does not
-  swap them for a "better" one of the backpack; he takes a weapon of the backpack only when nothing in the slots can
-  shoot (no ammo): into a free slot, or, both slots taken by guns without ammo, **for the fight** he puts a loaded gun
-  in place of an empty one, the given gun goes to the backpack and is remembered. It comes back to its slot as soon as
-  it has ammo (given, picked up) or the fight is over (30 seconds without an enemy). While it is out it is not sold. The
-  swap survives a save (the addon keeps it by the ids of the items). If you move the weapons in the window yourself, the
-  swap is dropped. For a given gun without ammo the companion writes once in the PDA "No ammo for "...". I will fight
-  with something else for now." (the engine — `ai_stalker_fire.cpp`, `object_actions.cpp`).
+  swap them for a "better" one of the backpack: he **always** uses the weapons given to the slots, even without ammo in
+  the inventory — like any NPC of the game he shoots without ammo (the reload fills the magazine without boxes). He takes a weapon of the backpack only when
+  the slots 2 and 3 hold no weapon (or its ammo cannot be unlimited, e.g. grenades of a launcher), and only into a free
+  slot; a given gun never goes to the backpack (the engine — `ai_stalker_fire.cpp`, `object_actions.cpp`,
+  `object_property_evaluators.cpp`).
 - **Move rules** (`actor_menu_partner_equipment_before_move`): nothing untradable is taken from the companion
   (`can_trade = false`, `quest_item`, `gw_task_item`), task items are not given to him.
 - **The sale** does not touch the equipment: the slots, the hands and the belt are not sold; items given to his

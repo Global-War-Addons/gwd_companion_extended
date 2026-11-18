@@ -39,14 +39,6 @@ visuals = {}
 -- Бойцы, которым после выхода в онлайн вернуть модель: [id] = time_global() выхода (рантайм)
 local pending_visual = {}
 local warned_visual = false
--- Оружие, о котором боец уже сказал «нет патронов»: [id вещи] = true (рантайм, одно сообщение на ствол за сессию)
-local warned_ammo = {}
--- Временная подмена оружия (решение разработчика 2026-11-15): в бою, когда у стволов слотов 2 / 3 нет патронов, движок
--- кладёт в слот заряженный ствол из рюкзака и помнит вынутый (npc:equipment_swapped(слот)); вынутый вернётся в слот,
--- когда к нему будут патроны или бой кончится (30 с без врага). Память движка - только рантайм (как флаг), поэтому
--- аддон хранит её в своём сейве по id вещей: [id НПС] = {[2] = id ствола, [3] = id ствола}, обновляет при сохранении
--- (онлайн-бойцы с флагом; у офлайн-бойцов - последняя известная) и отдаёт движку при выходе бойца в онлайн
-swaps = {}
 
 ----------------------------------------------------------------------------------------------------------------------
 -- Флаг движка
@@ -96,7 +88,6 @@ end
 -- загрузки (после неё - в рюкзаке), модель не трогается
 local function drop_editable(npc, why)
   editable[npc:id()] = nil
-  swaps[npc:id()] = nil
   if npc.set_equipment_editable and npc:equipment_editable() then
     npc:set_equipment_editable(false)
     log("equipment: %s - the flag is off (%s)", npc:name(), why)
@@ -184,46 +175,13 @@ end
 ----------------------------------------------------------------------------------------------------------------------
 -- События
 ----------------------------------------------------------------------------------------------------------------------
--- Память подмены оружия из сейва - движку (флаг уже стоит). Вещи бойца в этот момент ещё не разложены: движок проверяет
--- id лениво, при выборе оружия (нет вещи у бойца или она снова в слоте - запись снимается)
-local function restore_swaps(npc)
-  local rec = swaps[npc:id()]
-  if not (rec and npc.set_equipment_swapped) then
-    return
-  end
-  for slot, item_id in pairs(rec) do
-    npc:set_equipment_swapped(slot, item_id)
-    log("equipment: %s - the weapon %s swapped out of the slot %s (from the save)", npc:name(), tostring(item_id),
-      tostring(slot))
-  end
-end
-
--- Прочитать память подмены у онлайн-бойцов с флагом (перед сохранением)
-local function read_swaps()
-  for id in pairs(editable) do
-    local st = db.storage[id]
-    local npc = st and st.object
-    if npc and npc.equipment_swapped then
-      local rec = nil
-      for slot = 2, 3 do
-        local item_id = npc:equipment_swapped(slot)
-        if item_id and item_id >= 0 then
-          rec = rec or {}
-          rec[slot] = item_id
-        end
-      end
-      swaps[id] = rec
-    end
-  end
-end
-
--- npc_on_net_spawn: флаг (до раскладки вещей), память подмены оружия, модель позже (tick)
+-- npc_on_net_spawn: флаг (до раскладки вещей) и модель позже (tick)
 function on_npc_spawn(npc)
   if not npc then
     return
   end
-  if eligible(npc) and set_editable(npc) then
-    restore_swaps(npc)
+  if eligible(npc) then
+    set_editable(npc)
   end
   if visuals[npc:id()] then
     pending_visual[npc:id()] = time_global()
@@ -262,7 +220,6 @@ end
 -- Боец погиб: его модель больше не нужна
 function on_npc_death(se_npc)
   if se_npc then
-    swaps[se_npc.id] = nil
     editable[se_npc.id] = nil
     pending_visual[se_npc.id] = nil
     visuals[se_npc.id] = nil
@@ -298,35 +255,11 @@ function before_move(npc, item, to_npc, place, slot, flags)
   end
 end
 
--- Ствол в слоте 2 / 3 без патронов (ни в магазине, ни в инвентаре бойца): боец один раз говорит об этом игроку. Движок
--- (ai_stalker_fire.cpp) воюет оружием из слотов; стрелять нечем - берёт заряженное из рюкзака, но только в свободный
--- слот: выданный игроком ствол из слота не выкидывается. Оба слота заняты пустыми стволами - боец без огнестрела
-local function check_ammo(npc, item)
-  if not (item and gwd_companion_extended_loot.is_firearm(item)) or warned_ammo[item:id()] then
-    return
-  end
-  if item:get_ammo_total() > 0 then
-    return
-  end
-  warned_ammo[item:id()] = true
-  local sec = item:section()
-  local name = game.translate_string(system_ini():r_string_ex(sec, "inv_name") or sec)
-  log("equipment: %s has no ammo for %s", npc:name(), sec)
-  utils.news_params(npc:character_name(), common.text("st_gwd_ce_no_ammo", name), npc:character_icon(), 0,
-    common.setting("news_showtime_ms", 10000))
-end
-
--- actor_menu_partner_equipment_changed(npc, place, slot, item, old_id), боец с флагом: слот костюма - модель, слоты
--- оружия 2 / 3 - подсказка «нет патронов»
+-- actor_menu_partner_equipment_changed(npc, place, slot, item, old_id), боец с флагом: слот костюма - модель. Оружие
+-- слотов 2 / 3 напарник с флагом берёт всегда, и без патронов в инвентаре - как любой НПС, он стреляет без патронов
+-- (движок: CInventoryOwner::EquipmentSlotWeaponReady), подсказки о патронах нет
 function equipment_changed(npc, place, slot, item, old_id)
-  if place ~= "slot" or not (npc and npc:alive() and is_editable(npc)) then
-    return
-  end
-  if slot == 2 or slot == 3 then
-    check_ammo(npc, item)
-    return
-  end
-  if slot ~= OUTFIT_SLOT then
+  if place ~= "slot" or slot ~= OUTFIT_SLOT or not (npc and npc:alive() and is_editable(npc)) then
     return
   end
   log("equipment: the outfit of %s: %s (was %s)", npc:name(), item and item:section() or "none", tostring(old_id))
@@ -473,26 +406,9 @@ end
 ----------------------------------------------------------------------------------------------------------------------
 function save(d)
   d.visuals = visuals
-  read_swaps()
-  d.swaps = swaps
 end
 
 function load(d)
-  swaps = {}
-  if type(d) == "table" and type(d.swaps) == "table" then
-    for id, rec in pairs(d.swaps) do
-      if type(rec) == "table" then
-        local r = nil
-        for slot, item_id in pairs(rec) do
-          if (slot == 2 or slot == 3) and type(item_id) == "number" then
-            r = r or {}
-            r[slot] = item_id
-          end
-        end
-        swaps[id] = r
-      end
-    end
-  end
   visuals = {}
   if type(d) == "table" and type(d.visuals) == "table" then
     for id, rec in pairs(d.visuals) do
@@ -501,15 +417,11 @@ function load(d)
       end
     end
   end
-  -- бойцы, вышедшие в онлайн раньше загрузки сейва аддона (порядок событий не гарантирован): подмена и модель - сейчас
+  -- бойцы, вышедшие в онлайн раньше загрузки сейва аддона (порядок событий не гарантирован): модель - сейчас
   for id in pairs(editable) do
     local st = db.storage[id]
-    local npc = st and st.object
-    if npc then
-      restore_swaps(npc)
-      if visuals[id] then
-        pending_visual[id] = time_global()
-      end
+    if st and st.object and visuals[id] then
+      pending_visual[id] = time_global()
     end
   end
 end
@@ -518,6 +430,5 @@ end
 function skipped(ids)
   for id in pairs(ids) do
     visuals[id] = nil
-    swaps[id] = nil
   end
 end
