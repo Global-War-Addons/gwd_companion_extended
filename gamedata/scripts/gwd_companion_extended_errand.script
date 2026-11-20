@@ -31,6 +31,9 @@
 --     снимается сразу при старте, а не через 2 с на следующем скане базы. Пока отряд онлайн, step раз в poll_ms
 --     держит флаги снятыми (keep_loot_off): боец, вышедший в онлайн после старта, или флаг, вернувшийся мимо хуков
 --     (другой аддон, квест), - снова сняты, прежнее значение бойца запоминается один раз.
+--   - rec.locked (поле записи, в сейве): пока true, логика командира не меняется - хук companion_logic_hook не
+--     даёт базе заново поставить ему beh@base, step возвращает секцию поручения, если её всё же переключили.
+--     Снимается в finish (после продажи и сообщения в ПДА) и при уходе отряда в офлайн-фазы (depart, sell_on_leave).
 -- Инфопоршни офлайн-НПС не поменять (у alife() только has_info), поэтому конец поручения, пока отряд офлайн, оставляет
 -- запись pending[id НПС]: флаги вернутся, когда НПС выйдет в онлайн. Пока запись командира есть, при смене уровня
 -- игроком отряд переносится к нему так же, как это делает axr_companions (у командира ещё стоит npcx_beh_wait, и база
@@ -259,7 +262,9 @@ function start(npc, opts)
     icon = commander:character_icon(),
     prev_teleport = se_var(cid, cname, "companion_cannot_teleport") == true,
     started = common.now_table(),
-    members = {}
+    members = {},
+    -- логика командира не меняется до конца торговли (см. logic_locked)
+    locked = true
   }
   -- весь отряд - в режим «следовать» (снимает «ждать» и точку боя из укрытия), потом снять обыск и подбор
   axr_companions.set_companion_squad_move_mode(2, commander, squad)
@@ -289,6 +294,9 @@ function finish(squad_id, reason, opts)
   if not rec then
     return
   end
+  -- флаг поручения снимается до перевода командира в beh@base (complete_local зовёт finish уже после продажи и
+  -- сообщения в ПДА)
+  rec.locked = false
   errands[squad_id] = nil
   remove_spot(squad_id)
   local squad = alife_object(squad_id)
@@ -550,6 +558,7 @@ local function depart(squad, rec)
   end
   local commander = common.commander_object(squad)
   if commander then
+    rec.locked = false
     switch_section(commander, BASE_SECTION)
   end
   rec.transit_sec = route.travel_seconds(squad, rec.base_id)
@@ -575,6 +584,7 @@ local function sell_on_leave(squad, rec)
   rec.sold = {items = res.items, total = res.total, actor = res.actor, npc = res.npc}
   local commander = common.commander_object(squad)
   if commander then
+    rec.locked = false
     switch_section(commander, BASE_SECTION)
   end
   set_phase(rec, "wait_at_base")
@@ -687,6 +697,54 @@ local function abort(squad, rec, id)
   finish(squad.id, id)
 end
 
+-- Флаг rec.locked (поле записи, идёт в сейв): true - командир идёт к торговцу / торгует / идёт к переходу, и его логика
+-- не меняется: секция поручения держится до конца торговли. Ставится в start, снимается в finish (после продажи и
+-- сообщения в ПДА - complete_local) и при уходе отряда в офлайн-фазы (depart, sell_on_leave). Только после этого
+-- командир переходит в beh@base и снова следует за игроком.
+-- Зачем: база заново ставит напарнику логику (axr_companions.setup_companion_logic -> [logic] active = beh@base), и
+-- делает это постоянно. Отряд-напарник раз в несколько секунд «доходит» до цели-игрока (sim_squad_scripted:
+-- specific_update -> se_actor:on_reach_target -> SIMBOARD:assign_squad_to_smart(squad, nil) -> smart_terrain:
+-- unregister_npc -> xr_logic.initialize_obj -> setup_companion_logic; лог 2026-11-19, база «Фабрика»). Без флага
+-- командир то и дело оказывался в beh@base: поручение снималось без продажи, вещи оставались у него.
+
+-- Командир npc держит логику поручения: его отряд в онлайн-фазе с флагом locked, он командир отряда
+function logic_locked(npc)
+  local rec, squad = of_npc(npc)
+  if rec and rec.locked and squad and ONLINE_PHASES[rec.phase] and squad:commander_id() == npc:id() then
+    return rec
+  end
+  return nil
+end
+
+-- Вернуть командира в секцию поручения (у него её переключили мимо хука). where - для лога
+function keep_section(npc, rec, where)
+  rec._kept = (rec._kept or 0) + 1
+  log("errand: %s keeps %s (%s, %s)", npc:name(), ACTIVE_SECTION, where, tostring(rec._kept))
+  return switch_section(npc, ACTIVE_SECTION)
+end
+
+-- around-хук на axr_companions.setup_companion_logic (gwd_companion_extended_main). Командиру с флагом locked, у
+-- которого логика поручения уже стоит, база логику не переставляет - вызов не идёт дальше (он лишь заново активировал
+-- бы beh@base). Нет ещё логики (выход в онлайн: storage новый) - база ставит её как обычно, затем сразу секция
+-- поручения. Остальным напарникам вызов идёт базе как есть
+function companion_logic_hook(next, npc, ...)
+  local rec = npc and logic_locked(npc)
+  if not rec then
+    return next(npc, ...)
+  end
+  local st = db.storage[npc:id()]
+  if st and st.ini and st.active_section == ACTIVE_SECTION then
+    rec._skipped = (rec._skipped or 0) + 1
+    if rec._skipped == 1 or rec._skipped % 10 == 0 then
+      log("errand: %s is on an errand - the companion logic is not set up again (%s)", npc:name(),
+        tostring(rec._skipped))
+    end
+    return
+  end
+  next(npc, ...)
+  keep_section(npc, rec, "setup_companion_logic")
+end
+
 local function step(squad_id, rec)
   local squad = alife_object(squad_id)
   if not (squad and IsSquad(squad)) or squad:npc_count() == 0 then
@@ -726,6 +784,11 @@ local function step(squad_id, rec)
     end
     local cst = db.storage[commander:id()]
     if cst and cst.active_section and cst.active_section ~= ACTIVE_SECTION then
+      if rec.locked then
+        -- флаг поручения: логика командира не меняется до конца торговли - кто бы её ни переключил
+        keep_section(commander, rec, "step, was " .. tostring(cst.active_section))
+        return
+      end
       finish(squad_id, "the logic of the commander is " .. tostring(cst.active_section))
       return
     end
@@ -957,6 +1020,10 @@ function load(m_data)
       if type(rec) == "table" and rec.phase and type(rec.phase_since) == "table" then
         rec.squad_id = id
         rec.members = rec.members or {}
+        -- сейв до флага: в онлайн-фазе логика командира держится, как у нового поручения
+        if rec.locked == nil then
+          rec.locked = ONLINE_PHASES[rec.phase] == true
+        end
         errands[id] = rec
       end
     end

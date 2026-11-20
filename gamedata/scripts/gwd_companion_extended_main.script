@@ -98,6 +98,10 @@ function on_load(ctx)
   for _, target in ipairs(SQUAD_ORDER_HOOKS) do
     addons.hook(target, gwd_companion_extended_errand.squad_order_hook)
   end
+  -- база то и дело заново ставит напарнику логику (отряд «дошёл» до игрока и снят со смарта, выход в онлайн):
+  -- командиру отряда с флагом поручения (rec.locked) логика не меняется до конца торговли
+  -- (gwd_companion_extended_errand.companion_logic_hook; остальным напарникам вызов идёт базе как есть)
+  addons.hook("axr_companions.setup_companion_logic", gwd_companion_extended_errand.companion_logic_hook)
 end
 
 ----------------------------------------------------------------------------------------------------------------------
