@@ -24,6 +24,12 @@ portrait; `tiles_show_visual = false` - always the portrait). The health is refr
 fighters and those who left the squad are not shown. Tiles are informational only - they are not clickable and do not
 interfere with the buttons of the menu. They appear and disappear with it.
 
+Hint: the cursor over a tile shows a window with the fighter's data next to it - name, health in %, faction, rank, how
+many items he collected (the loot ledger of the addon; sold items are written off) and how many medkits he has (healing
+items of the `medkits` list in `ai_tweaks\xr_eat_medkit.ltx` of the base - what NPCs heal with) and hydrocodone. For
+an offline fighter (far from the player) the medkit and hydrocodone counts are unknown. The data is refreshed while the
+cursor is over the tile.
+
 Layout: the tiles are always full size, in two blocks of 6 columns x 3 rows centered on the screen - between the
 columns of the addon buttons and off the command buttons. The first 18 are in the top block at the top edge of the
 screen (left to right, top to bottom), the next 18 in the bottom block at the bottom edge (the first row of the bottom
@@ -60,6 +66,14 @@ tiles is fully visible.
 
 Each new value is a new picture in the preview cache of the engine until the game is closed (on DX11 - a file in
 `appdata\cached_dyn_textures` too), so the intermediate values of a dragged slider are not rendered.
+
+## Self-healing with hydrocodone
+
+The base gives an NPC a medkit only when his health is below its threshold (`medkit_health` in
+`ai_tweaks\xr_eat_medkit.ltx`, 60%). A companion also heals himself with hydrocodone: health below `painkiller_hp` (75%)
+and hydrocodone in the inventory - after 1.5-3 s he takes one dose (+`painkiller_heal`, 15% health), the next one not
+earlier than `painkiller_cooldown_sec` (60 s) later. Base medkits come first: below the base threshold with a medkit at
+hand, hydrocodone is not used. `painkiller_hp = 0` turns hydrocodone self-healing off. Settings are in `settings.ltx`.
 
 ## Selling the loot: how to play
 

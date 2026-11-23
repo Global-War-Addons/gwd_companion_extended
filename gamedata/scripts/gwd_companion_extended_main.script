@@ -129,6 +129,7 @@ local function on_update()
   gwd_companion_extended_dialogs.exchange_tick()
   gwd_companion_extended_equipment.tick()
   gwd_companion_extended_tiles.update()
+  gwd_companion_extended_painkillers.tick()
 end
 
 -- Снаряжение напарника в окне обмена (gwd_companion_extended_equipment): правила переноса, модель по костюму, пояс

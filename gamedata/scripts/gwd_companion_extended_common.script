@@ -164,6 +164,71 @@ function percent(share)
 end
 
 ----------------------------------------------------------------------------------------------------------------------
+-- Медицина: самолечение НПС базы (xr_eat_medkit, configs\ai_tweaks\xr_eat_medkit.ltx) и гидрокодон
+----------------------------------------------------------------------------------------------------------------------
+-- Секция гидрокодона (configs\misc\items\medical.ltx)
+PAINKILLER_SECTION = "painkillers"
+
+local MEDKITS_INI = "ai_tweaks\\xr_eat_medkit.ltx"
+local MEDKITS_DEFAULT = "medkit,medkit_army,medkit_scientic"
+-- {sections = {[секция] = true}, health = порог 0..1, enabled = самолечение базы включено}; читается один раз
+local base_healing = nil
+
+local function read_base_healing()
+  if base_healing then
+    return base_healing
+  end
+  base_healing = {sections = {}, health = 0.6, enabled = false}
+  local ini = ini_file(MEDKITS_INI)
+  local list = ini and ini:r_string_ex("plugin", "medkits") or nil
+  if type(list) ~= "string" or list == "" then
+    list = MEDKITS_DEFAULT
+  end
+  for sec in string.gmatch(list, "[^,%s]+") do
+    base_healing.sections[sec] = true
+  end
+  if ini then
+    base_healing.enabled = ini:r_bool_ex("plugin", "enable", false) == true
+    base_healing.health = (ini:r_float_ex("plugin", "medkit_health") or 60) / 100
+  end
+  return base_healing
+end
+
+-- Секции, которыми лечится НПС базы (список medkits): {[секция] = true}
+function medkit_set()
+  return read_base_healing().sections
+end
+
+-- Порог здоровья (0..1), ниже которого база сама даёт НПС аптечку; nil - самолечение базы выключено
+function base_medkit_health()
+  local h = read_base_healing()
+  return h.enabled and h.health or nil
+end
+
+-- Сколько предметов в инвентаре онлайн-НПС: sections - таблица {[секция] = true} или одна секция строкой
+function count_items(npc, sections)
+  local one = type(sections) == "string" and sections or nil
+  local n = 0
+  npc:iterate_inventory(function(owner, item)
+    local sec = item:section()
+    if (one and sec == one) or (not one and sections[sec]) then
+      n = n + 1
+    end
+  end, npc)
+  return n
+end
+
+-- Есть ли у онлайн-НПС хоть одна аптечка базы
+function has_medkit(npc)
+  for sec in pairs(medkit_set()) do
+    if npc:object(sec) then
+      return true
+    end
+  end
+  return false
+end
+
+----------------------------------------------------------------------------------------------------------------------
 -- Время: таблицы utils.CTime_to_table
 ----------------------------------------------------------------------------------------------------------------------
 function now_table()

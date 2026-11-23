@@ -237,6 +237,41 @@
         <text>You're too far away - calling off the assault on "%s", coming to you.</text>
     </string>
 
+    <!-- Подсказка плитки напарника в меню команд (gwd_companion_extended_tiles): курсор над плиткой -->
+    <string id="st_gwd_ce_hint_name">
+        <text>%s</text>
+    </string>
+    <string id="st_gwd_ce_hint_health">
+        <text>Health: %d%%</text>
+    </string>
+    <string id="st_gwd_ce_hint_faction">
+        <text>Faction: %s</text>
+    </string>
+    <string id="st_gwd_ce_hint_rank">
+        <text>Rank: %s</text>
+    </string>
+    <string id="st_gwd_ce_hint_loot">
+        <text>Items collected: %d</text>
+    </string>
+    <string id="st_gwd_ce_hint_medkits">
+        <text>Medkits: %d</text>
+    </string>
+    <string id="st_gwd_ce_hint_medkits_none">
+        <text>Medkits: none</text>
+    </string>
+    <string id="st_gwd_ce_hint_medkits_unknown">
+        <text>Medkits: no data (too far away)</text>
+    </string>
+    <string id="st_gwd_ce_hint_painkillers">
+        <text>Hydrocodone: %d</text>
+    </string>
+    <string id="st_gwd_ce_hint_painkillers_none">
+        <text>Hydrocodone: none</text>
+    </string>
+    <string id="st_gwd_ce_hint_painkillers_unknown">
+        <text>Hydrocodone: no data (too far away)</text>
+    </string>
+
     <!-- ImGui-инструмент «Превью напарников» (gwd_companion_extended_previews): редактор F10 -> «Аддоны» -->
     <string id="st_gwd_ce_prev_tool">
         <text>Companion previews</text>

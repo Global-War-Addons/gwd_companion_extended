@@ -3,8 +3,12 @@
 -- The quick command menu (middle mouse button, ui_addon_companions_context_menu.xml) gets a row of info tiles along
 -- the top of the screen: one tile per living member of every companion squad. A tile is the command-button plate
 -- (the same texture and slice as the buttons of the menu) with a picture of the member above and a health bar under
--- it. The health bar shows the current health of the NPC (health / max_health) and is refreshed while the menu is
--- open. Tiles are informational only: no callbacks, no input.
+-- it. The health bar shows
+-- the current health of the NPC (health / max_health) and is refreshed while the menu is open. Tiles take no clicks;
+-- the cursor over a tile shows a hint next to it (update_hint): the name of the member, health in %, the number of
+-- items found (the loot ledger, gwd_companion_extended_loot.total_of), rank, faction and the healing items he carries
+-- (the medkits list of the base NPC healing, ai_tweaks\xr_eat_medkit.ltx) and hydrocodone (unknown for an offline
+-- member).
 --
 -- Picture of the tile (config [gwd_ce_settings] of the addon, settings.ltx):
 --   tiles_show_visual = true  - the current model visual of the NPC (npc:get_visual_name(), rendered by the engine
@@ -83,10 +87,25 @@ local LEGACY_PAN_Y = 0.5
 local LEGACY_DISTANCE = 1.7
 
 -- Tiles of the open menu: {wnd, pic_w, pic_h, use_visual, size, yaw, pitch, fit, pan_y, distance, aspect, tex_w,
--- tex_h, ui_kx, poll_at, items = {{id, pic, fill, x, y, w, visual, thumb_done, pic_x, pic_y, pic_w, pic_h}}}; nil - no
+-- tex_h, ui_kx, poll_at, hint (make_hint), items = {{id, pic, fill, x, y, w, visual, thumb_done, pic_x, pic_y, pic_w,
+-- pic_h, tile_x, tile_y}}}; nil - no
 -- tiles (the menu is closed or there are no living companions). Only the statics are kept: the member itself is
 -- looked up again on every update (no stale object references)
 local tiles = nil
+
+-- Hint of the tile under the cursor (window coordinates): a frame plate with a dark plate and the text inside. The text
+-- of the hovered member is rebuilt when the cursor moves to another tile and every HINT_REFRESH_MS (health changes)
+local HINT_W = 250
+local HINT_PAD = 8
+local HINT_BORDER = 1
+local HINT_OFFSET_X = 18
+local HINT_OFFSET_Y = 22
+local HINT_REFRESH_MS = 250
+local HINT_MARGIN = 4
+local UI_W = 1024
+local UI_H = 768
+
+-- The healing items of the hint: common.medkit_set (the base NPC healing list) and common.PAINKILLER_SECTION
 
 -- The quick command menu is open (its hooks InitControls / CloseTheMenu), with or without tiles
 local menu_open = false
@@ -310,6 +329,133 @@ local function make_picture(wnd, id, x, y, w, h)
   return make_static(wnd, x, y, w, h, icon or BAR_TEXTURE, icon and nil or GetARGB(255, 30, 34, 30))
 end
 
+-- The hint text of the member (lines joined by the UI line break \n of the complex text mode): name, health, faction,
+-- rank, items found, healing items, hydrocodone. The online game object gives live values; an offline member - the
+-- server object (healing items unknown). "" - no object
+local function member_hint_text(id)
+  local st = db.storage[id]
+  local npc = st and st.object
+  local sim = alife()
+  local se = sim and sim:object(id)
+  if not (npc or se) then
+    return ""
+  end
+  local name, faction, rank
+  if npc then
+    name = npc:character_name()
+    faction = npc:character_community()
+    rank = ranks.get_obj_rank_name(npc)
+  else
+    name = se.character_name and se:character_name() or se:name()
+    faction = se.community and se:community() or nil
+    rank = se.rank and ranks.get_se_obj_rank_name(se) or ""
+  end
+  local rank_title = (rank and rank ~= "") and game.translate_string("st_rank_" .. rank) or "?"
+  local hp = math.floor(member_ratio(id) * 100 + 0.5)
+  local lines = {
+    common.text("st_gwd_ce_hint_name", name or "?"),
+    common.text("st_gwd_ce_hint_health", hp),
+    common.text("st_gwd_ce_hint_faction", common.faction_title(faction)),
+    common.text("st_gwd_ce_hint_rank", rank_title),
+    common.text("st_gwd_ce_hint_loot", gwd_companion_extended_loot.total_of(id))
+  }
+  if not npc then
+    lines[#lines + 1] = common.text("st_gwd_ce_hint_medkits_unknown")
+    lines[#lines + 1] = common.text("st_gwd_ce_hint_painkillers_unknown")
+  else
+    local medkits = common.count_items(npc, common.medkit_set())
+    if medkits > 0 then
+      lines[#lines + 1] = common.text("st_gwd_ce_hint_medkits", medkits)
+    else
+      lines[#lines + 1] = common.text("st_gwd_ce_hint_medkits_none")
+    end
+    local painkillers = common.count_items(npc, common.PAINKILLER_SECTION)
+    if painkillers > 0 then
+      lines[#lines + 1] = common.text("st_gwd_ce_hint_painkillers", painkillers)
+    else
+      lines[#lines + 1] = common.text("st_gwd_ce_hint_painkillers_none")
+    end
+  end
+  return table.concat(lines, "\\n")
+end
+
+-- The hint window in the menu window, hidden: a frame plate (bg), a dark plate inside it and the text over them.
+-- Attached after the tiles - drawn over them
+local function make_hint(wnd)
+  local bg = make_static(wnd, 0, 0, HINT_W, HINT_PAD * 2, BAR_TEXTURE, GetARGB(255, 70, 92, 70))
+  local plate = make_static(bg, HINT_BORDER, HINT_BORDER, HINT_W - HINT_BORDER * 2, HINT_PAD * 2 - HINT_BORDER * 2,
+    BAR_TEXTURE, GetARGB(235, 16, 20, 16))
+  local text = CUIStatic()
+  text:SetAutoDelete(true)
+  bg:AttachChild(text)
+  text:SetWndRect(Frect():set(HINT_PAD, HINT_PAD, HINT_W - HINT_PAD, HINT_PAD + 16))
+  text:SetFont(GetFontLetterica16Russian())
+  text:SetTextComplexMode(true)
+  text:SetTextColor(255, 215, 215, 200)
+  text:Show(true)
+  bg:Show(false)
+  return {bg = bg, plate = plate, text = text, id = nil, at = 0, str = nil, h = HINT_PAD * 2}
+end
+
+-- The tile under the cursor and the cursor position (window coordinates: the menu window is 1024x768 at 0, 0 - the
+-- coordinates of the UI cursor). nil - the cursor is not over a tile
+local function hovered_item()
+  local pos = GetCursorPosition()
+  if not pos then
+    return nil, nil
+  end
+  for i = 1, #tiles.items do
+    local item = tiles.items[i]
+    if pos.x >= item.tile_x and pos.x < item.tile_x + TILE_W and pos.y >= item.tile_y and pos.y < item.tile_y + TILE_H then
+      return item, pos
+    end
+  end
+  return nil, pos
+end
+
+-- Show the hint of the tile under the cursor next to the cursor (right-down, flipped at the window edges), hide it
+-- when the cursor is off the tiles. The text is rebuilt for another tile and every HINT_REFRESH_MS
+local function update_hint(now)
+  local hint = tiles.hint
+  if not hint then
+    return
+  end
+  local item, pos = hovered_item()
+  if not item then
+    if hint.id then
+      hint.bg:Show(false)
+      hint.id = nil
+    end
+    return
+  end
+  if item.id ~= hint.id or now - hint.at >= HINT_REFRESH_MS then
+    hint.id = item.id
+    hint.at = now
+    local str = member_hint_text(item.id)
+    if str ~= hint.str then
+      hint.str = str
+      hint.text:SetText(str)
+      hint.text:AdjustHeightToText()
+      local text_h = hint.text:GetHeight()
+      hint.h = math.floor(text_h + HINT_PAD * 2 + 0.5)
+      hint.text:SetWndRect(Frect():set(HINT_PAD, HINT_PAD, HINT_W - HINT_PAD, HINT_PAD + text_h))
+      hint.plate:SetWndRect(Frect():set(HINT_BORDER, HINT_BORDER, HINT_W - HINT_BORDER, hint.h - HINT_BORDER))
+    end
+    hint.bg:Show(true)
+  end
+  local x = pos.x + HINT_OFFSET_X
+  if x + HINT_W > UI_W - HINT_MARGIN then
+    x = pos.x - HINT_W - HINT_MARGIN
+  end
+  local y = pos.y + HINT_OFFSET_Y
+  if y + hint.h > UI_H - HINT_MARGIN then
+    y = pos.y - hint.h - HINT_MARGIN
+  end
+  x = common.clamp(x, HINT_MARGIN, UI_W - HINT_W - HINT_MARGIN)
+  y = common.clamp(y, HINT_MARGIN, math.max(HINT_MARGIN, UI_H - hint.h - HINT_MARGIN))
+  hint.bg:SetWndRect(Frect():set(x, y, x + HINT_W, y + hint.h))
+end
+
 -- The preview parameters of the tiles for the picture area pic_w x pic_h (window units): the settings of
 -- [gwd_ce_settings] (with the overrides of the Companion previews tool, gwd_companion_extended_common.setting) and the
 -- frame of the engine. The engine with level.ui_preview_fit fits the top part of the model box of tiles_preview_fit of
@@ -396,6 +542,7 @@ function update()
   if framed then
     apply_framing(false)
   end
+  update_hint(now)
 end
 
 -- The living members of the list ids sorted by health: the most wounded first, equal health - the order of ids (a
@@ -465,8 +612,10 @@ function build(wnd)
     local fill = make_static(wnd, bx, bar_y, bar_w, BAR_H, BAR_TEXTURE, bar_color(1))
     state.items[#state.items + 1] = {id = id, pic = pic, visual = visual, thumb_done = false,
       pic_x = px, pic_y = py, pic_w = pic_w, pic_h = pic_h,
-      fill = fill, x = bx, y = bar_y, w = bar_w}
+      fill = fill, x = bx, y = bar_y, w = bar_w, tile_x = x, tile_y = y}
   end
+  -- the hint of the tile under the cursor: attached last, drawn over the tiles
+  state.hint = make_hint(wnd)
   tiles = state
   update()
   log("tiles: %d companion tile(s) built (%s)", n, use_visual and "model visuals" or "portrait icons")
@@ -497,6 +646,11 @@ function refresh()
     item.visual = params.use_visual and member_visual(item.id) or nil
     item.thumb_done = false
   end
+  -- the new pictures are attached after the hint: the hint is made again to stay over them
+  if tiles.hint then
+    wnd:DetachChild(tiles.hint.bg)
+  end
+  tiles.hint = make_hint(wnd)
   tiles.poll_at = false
   update()
   log("tiles: refreshed with new preview settings (%s)", params.use_visual and "model visuals" or "portrait icons")

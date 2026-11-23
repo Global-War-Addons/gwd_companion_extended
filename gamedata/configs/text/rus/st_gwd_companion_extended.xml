@@ -237,6 +237,41 @@
         <text>Ты слишком далеко - штурм «%s» отменяем, идём к тебе.</text>
     </string>
 
+    <!-- Подсказка плитки напарника в меню команд (gwd_companion_extended_tiles): курсор над плиткой -->
+    <string id="st_gwd_ce_hint_name">
+        <text>%s</text>
+    </string>
+    <string id="st_gwd_ce_hint_health">
+        <text>Здоровье: %d%%</text>
+    </string>
+    <string id="st_gwd_ce_hint_faction">
+        <text>Группировка: %s</text>
+    </string>
+    <string id="st_gwd_ce_hint_rank">
+        <text>Ранг: %s</text>
+    </string>
+    <string id="st_gwd_ce_hint_loot">
+        <text>Собрано предметов: %d</text>
+    </string>
+    <string id="st_gwd_ce_hint_medkits">
+        <text>Аптечки: %d</text>
+    </string>
+    <string id="st_gwd_ce_hint_medkits_none">
+        <text>Аптечки: нет</text>
+    </string>
+    <string id="st_gwd_ce_hint_medkits_unknown">
+        <text>Аптечки: нет данных (боец далеко)</text>
+    </string>
+    <string id="st_gwd_ce_hint_painkillers">
+        <text>Гидрокодон: %d</text>
+    </string>
+    <string id="st_gwd_ce_hint_painkillers_none">
+        <text>Гидрокодон: нет</text>
+    </string>
+    <string id="st_gwd_ce_hint_painkillers_unknown">
+        <text>Гидрокодон: нет данных (боец далеко)</text>
+    </string>
+
     <!-- ImGui-инструмент «Превью напарников» (gwd_companion_extended_previews): редактор F10 -> «Аддоны» -->
     <string id="st_gwd_ce_prev_tool">
         <text>Превью напарников</text>
