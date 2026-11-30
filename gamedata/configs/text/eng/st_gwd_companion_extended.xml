@@ -22,6 +22,120 @@
         <text>A companion who sold the loot and waits for you at a base is marked on the PDA map.</text>
     </string>
 
+    <!-- Survival, anti-AWOL and squad size (gwd_companion_extended_survival / _awol / _squad_size) -->
+    <string id="ui_mm_gwd_ce_no_death">
+        <text>Companion is wounded, not killed</text>
+    </string>
+    <string id="ui_mm_gwd_ce_no_death_hint">
+        <text>A lethal hit does not kill a fighter of a companion squad: he goes down badly wounded and is invulnerable until healed (a medkit, the dialog with the companion). Off - companions die as usual. Does not work when a fighter dies offline, far from you.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_down_autorevive_min">
+        <text>Wounded stands up by himself, game minutes</text>
+    </string>
+    <string id="ui_mm_gwd_ce_down_autorevive_min_hint">
+        <text>After how many game minutes a badly wounded companion stands up by himself (with 30% health). Default 180. 0 - never: only when healed.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol">
+        <text>Bring back companions that fell behind</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_hint">
+        <text>A companion squad that fell far behind or stayed on another location first gets the order "follow me"; if it did not catch up, it is carried to you out of your sight. Squads in the "wait" or "patrol" mode, holding a point ("move to point"), on an assault, on an errand and wounded ones are not moved.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_distance">
+        <text>Fell behind if farther than, m</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_distance_hint">
+        <text>The distance to the player beyond which a companion squad counts as fallen behind.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_grace_sec">
+        <text>Time to catch up, seconds</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_grace_sec_hint">
+        <text>How many seconds a squad that fell behind gets to catch up with you before it is carried.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_notify">
+        <text>Report the return of a squad</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_notify_hint">
+        <text>Show a message when a companion that fell behind is carried to you.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_squad_size">
+        <text>Maximum companions</text>
+    </string>
+    <string id="ui_mm_gwd_ce_squad_size_hint">
+        <text>How many companions can be hired. 0 - as in the base game. Lowering it dismisses nobody: new ones are just not taken. Big squads put a heavy load on the AI and lower the frame rate.</text>
+    </string>
+    <string id="st_gwd_ce_awol_news">
+        <text>Fell behind, but caught up with you.</text>
+    </string>
+    <!-- Reminders about a wounded companion (gwd_companion_extended_reminders) -->
+    <string id="ui_mm_gwd_ce_rem_spot">
+        <text>Map spot of a wounded companion</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_spot_hint">
+        <text>While a companion is badly wounded, a spot is on him on the PDA map and the minimap (or on his base if he waits for you there).</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_tile">
+        <text>Wounded companion in the command menu</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_tile_hint">
+        <text>The tile of a badly wounded companion in the command menu: a red health bar and the line "Badly wounded" in the hint.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_notify">
+        <text>Report that a companion is badly wounded</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_notify_hint">
+        <text>A card at the moment of the fall (a click opens the PDA map) and a short news when the wounded one comes to his senses by himself.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_far">
+        <text>Remind about the wounded when far away</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_far_hint">
+        <text>If you are far from a badly wounded companion (100 m by default), a soft reminder with the distance comes: no sooner than 10 game minutes after the fall, then after 30 and 60 more minutes - at most 3 reminders per fall.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_level">
+        <text>Warn on a location change</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_level_hint">
+        <text>A warning when you leave for another location and a badly wounded companion stays (his squad is in the "wait" mode or on an errand).</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_evac">
+        <text>Wounded left on a location gets to a base</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_evac_hint">
+        <text>You left for another location and a badly wounded companion stayed: after a game hour he comes to his senses and his squad goes to the nearest friendly base and waits for you there. The spot is on the base.</text>
+    </string>
+    <string id="st_gwd_ce_rem_title">
+        <text>Companion wounded</text>
+    </string>
+    <string id="st_gwd_ce_rem_down">
+        <text>Companion %s is badly wounded.</text>
+    </string>
+    <string id="st_gwd_ce_rem_spot_hint">
+        <text>%s - badly wounded</text>
+    </string>
+    <string id="st_gwd_ce_rem_spot_base">
+        <text>%s - waits for you here</text>
+    </string>
+    <string id="st_gwd_ce_hint_down">
+        <text>Badly wounded</text>
+    </string>
+    <string id="st_gwd_ce_rem_far">
+        <text>%s is badly wounded and stayed %d m from you.</text>
+    </string>
+    <string id="st_gwd_ce_rem_level">
+        <text>%s is badly wounded and stays on the previous location.</text>
+    </string>
+    <string id="st_gwd_ce_rem_revived">
+        <text>Came to his senses.</text>
+    </string>
+    <string id="st_gwd_ce_rem_evac">
+        <text>%s came to his senses and got to the base "%s" (%s). Waits for you there.</text>
+    </string>
+    <string id="st_gwd_ce_rem_evac_place">
+        <text>%s came to his senses and waits for you where he stayed (%s).</text>
+    </string>
+
     <!-- Диалог «Продай найденное» (gwd_companion_extended_dialogs.xml, gwd_ce_sell_loot) -->
     <string id="st_gwd_ce_ask">
         <text>Can you go and sell the stuff you found?</text>

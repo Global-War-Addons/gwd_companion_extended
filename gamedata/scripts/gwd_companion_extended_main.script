@@ -21,6 +21,10 @@
 --                                   на лету, сохранение в профиле пользователя (addons.user_data)
 --   gwd_companion_extended_equipment снаряжение напарника в окне обмена: флаг движка, правила переноса, модель по
 --                                   костюму, защита и износ пояса (plans/addon_companion_extended/npc_equipment.md)
+--   gwd_companion_extended_survival a companion is wounded, not killed: a lethal hit puts the fighter down (plans/addon_companion_extended/survival_awol_size.md)
+--   gwd_companion_extended_awol     anti-AWOL: a squad that fell behind is carried to the player out of his sight
+--   gwd_companion_extended_squad_size the maximum number of companions (an option over axr_companions.max_actor_squad_size)
+--   gwd_companion_extended_reminders reminders about a downed companion: map spot, tile, cards, evacuation
 -- Конфиги: configs\gwd_companion_extended\settings.ltx ([gwd_ce_settings], DLTX-патч system.ltx), секция логики
 -- gwd_companion_extended_errand@go (DLTX-патч scripts\beh_companion.ltx), диалоги (gameplay\gwd_companion_extended_dialogs.xml, патч
 -- global_dialogs), строки st_gwd_companion_extended.xml.
@@ -61,12 +65,28 @@ local function register_options()
   addons.options.register(common.OPT_TAB, {id = common.OPT_ENABLED, typ = "check", default = true})
   -- метка ждущего на базе напарника на карте ПДА (В11)
   addons.options.register(common.OPT_TAB, {id = common.OPT_WAIT_SPOT, typ = "check", default = true})
+  -- companion survival (D5): a lethal hit lays the fighter down; he stands up by himself after 180 game minutes by default (0 - only when healed)
+  addons.options.register(common.OPT_TAB, {id = gwd_companion_extended_survival.OPT_NO_DEATH, typ = "check", default = true})
+  addons.options.register(common.OPT_TAB, {id = gwd_companion_extended_survival.OPT_AUTOREVIVE, typ = "track", default = 180,
+    min = 0, max = 240, step = 5, value_display = true})
+  -- anti-AWOL (D6): a squad that fell behind is carried to the player out of his sight
+  addons.options.register(common.OPT_TAB, {id = gwd_companion_extended_awol.OPT_AWOL, typ = "check", default = true})
+  addons.options.register(common.OPT_TAB, {id = gwd_companion_extended_awol.OPT_AWOL_DISTANCE, typ = "track", default = 60,
+    min = 30, max = 200, step = 5, value_display = true})
+  addons.options.register(common.OPT_TAB, {id = gwd_companion_extended_awol.OPT_AWOL_GRACE, typ = "track", default = 20,
+    min = 5, max = 120, step = 5, value_display = true})
+  addons.options.register(common.OPT_TAB, {id = gwd_companion_extended_awol.OPT_AWOL_NOTIFY, typ = "check", default = true})
+  -- squad size (D7): 0 - the limit of the base
+  addons.options.register(common.OPT_TAB, {id = gwd_companion_extended_squad_size.OPT_SQUAD_SIZE, typ = "track", default = 0,
+    min = 0, max = gwd_companion_extended_squad_size.MAX_SQUAD_SIZE, step = 1, value_display = true})
 end
 
 -- on_load вызывает движок в каждом Lua-состоянии, до меню, ПДА и партии: только регистрации
 function on_load(ctx)
   log("on_load: version %s, path %s", tostring(ctx.version), tostring(ctx.path))
   register_options()
+  -- reminders about a downed companion: the options of the layers and the type of the cards
+  gwd_companion_extended_reminders.init()
   -- схема логики командира в поручении: секции gwd_companion_extended_errand@... (scripts\beh_companion.ltx, патч аддона)
   addons.register_scheme("gwd_companion_extended_errand", "gwd_companion_extended_scheme", "stalker")
   -- «Давай переложим вещи»: пока открыт обмен этой ветки, у напарника видно и можно забрать всё, кроме снаряжения
@@ -130,6 +150,10 @@ local function on_update()
   gwd_companion_extended_equipment.tick()
   gwd_companion_extended_tiles.update()
   gwd_companion_extended_painkillers.tick()
+  gwd_companion_extended_survival.tick()
+  gwd_companion_extended_reminders.tick()
+  gwd_companion_extended_awol.tick()
+  gwd_companion_extended_squad_size.tick()
 end
 
 -- Снаряжение напарника в окне обмена (gwd_companion_extended_equipment): правила переноса, модель по костюму, пояс
@@ -143,6 +167,10 @@ end
 
 local function on_npc_before_hit(npc, power, dir, who, bone, hit_type, impulse, flags)
   gwd_companion_extended_equipment.on_before_hit(npc, power, dir, who, bone, hit_type, impulse, flags)
+end
+
+local function on_npc_before_hit_survival(npc, power, dir, who, bone, hit_type, impulse, flags)
+  gwd_companion_extended_survival.on_before_hit(npc, power, dir, who, bone, hit_type, impulse, flags)
 end
 
 -- Игрок забрал вещь у бойца в окне обмена: учёт найденного уменьшается (пара событий - gwd_companion_extended_loot)
@@ -163,6 +191,7 @@ end
 
 local function on_level_changing()
   gwd_companion_extended_errand.on_level_changing()
+  gwd_companion_extended_reminders.on_level_changing()
 end
 
 local function save_state(m_data)
@@ -171,6 +200,7 @@ local function save_state(m_data)
   gwd_companion_extended_errand.save(d)
   common.kept_save(d)
   gwd_companion_extended_equipment.save(d)
+  gwd_companion_extended_reminders.save(d)
   m_data[SAVE_KEY] = d
 end
 
@@ -180,6 +210,7 @@ local function load_state(m_data)
   gwd_companion_extended_errand.load(d)
   common.kept_load(d)
   gwd_companion_extended_equipment.load(d)
+  gwd_companion_extended_reminders.load(d)
   local n = 0
   for _ in pairs(gwd_companion_extended_errand.errands) do
     n = n + 1
@@ -197,6 +228,7 @@ end
 -- Движок вызывает on_game_start всех модулей аддона при старте партии
 function on_game_start()
   gwd_companion_extended_errand.reset()
+  gwd_companion_extended_reminders.reset()
   gwd_companion_extended_price.reset_cache()
   RegisterScriptCallback("npc_on_item_take", on_item_take)
   RegisterScriptCallback("npc_on_item_drop", on_npc_item_drop)
@@ -214,7 +246,20 @@ function on_game_start()
   -- пояс напарника: после обработчиков аддонов (приоритет 0), до резистов напарников базы (axr_companions, -100)
   event_bus.subscribe("npc_on_before_hit", on_npc_before_hit,
     {priority = gwd_companion_extended_equipment.HIT_PRIORITY})
+  -- companion survival (D5): a lethal hit puts the fighter down instead of killing him. After the resistance of the base
+  -- (-100): the power that is compared with the health is the final one
+  event_bus.subscribe("npc_on_before_hit", on_npc_before_hit_survival,
+    {priority = gwd_companion_extended_survival.HIT_PRIORITY})
+  -- squad size option (D7): applied at the start, then the tick keeps it
+  gwd_companion_extended_squad_size.apply()
   RegisterScriptCallback("save_state", save_state)
   RegisterScriptCallback("load_state", load_state)
   RegisterScriptCallback("on_save_objects_skipped", on_save_objects_skipped)
+end
+
+-- End of the Lua state: the downed companions stand up (invulnerability is dropped), the squad limit of the base is back
+function on_unload(ctx)
+  gwd_companion_extended_reminders.unload()
+  gwd_companion_extended_survival.unload()
+  gwd_companion_extended_squad_size.unload()
 end

@@ -1,0 +1,526 @@
+-- gwd_companion_extended_reminders - unobtrusive reminders about a companion who is down (badly wounded;
+-- gwd_companion_extended_survival, plans/addon_companion_extended/survival_awol_size.md).
+--
+-- Every layer has its own option on the tab of the addon (all on by default):
+--   1. a map spot on the downed fighter (PDA map and minimap) while he is down: the base spot type
+--      ui_pda2_medic_location (no own spot types: they would be an R_ASSERT when the addon is removed). The spot is put on
+--      the object id, so it works for an offline fighter too. After an evacuation (layer 8) it moves to his base;
+--   2. the tile of the fighter in the command menu: red health bar and track, the line "badly wounded" in the hint
+--      (gwd_companion_extended_tiles asks tile_down);
+--   3. (not made) a call for help by voice: the base already does it - a wounded stalker plays the sound theme help_heavy
+--      every 4-8 s by xr_wounded (action_wounded:execute, default hp_state "20|<state>@help_heavy"), so the layer would
+--      only double it;
+--   4. a notification card at the moment of the fall (survival.go_down -> on_down); a click opens the PDA map;
+--   5. the player went farther than remind_distance from the downed fighter: a soft reminder with the distance, at most 3 per fall
+--      (10, 30 and 60 game minutes after the fall / the previous reminder);
+--   6. the player changes the level while a downed fighter stays on this one (his squad does not teleport: "wait" /
+--      "patrol" / an errand): a warning from on_level_changing;
+--   7. (the rest is in survival) auto stand up: the option gwd_ce_down_autorevive_min is 180 game minutes by default, the
+--      fighter stands up with autorevive_health and on_revived gives the short news "came to his senses";
+--   8. evacuation (option): the player is on another level and the downed fighter stays - after evac_game_min game
+--      minutes he "comes to his senses" and his squad is carried to the nearest friendly base of his level (the same
+--      candidates as the errands: gwd_companion_extended_route.level_candidates) and waits there; the squad keeps its
+--      own mode (a squad in "wait" stays waiting). The pstor of an offline NPC cannot be changed, so the stand up
+--      itself (survival.stand_up) happens when the fighter is online again; the held point of the old place (pstor
+--      fight_from_point) of every fighter of the squad is cleared when he is online;
+--   9. help of the neighbours: nothing to do in the addon, the base already does it (xr_help_wounded: beh@general of
+--      the companions has no help_wounded_enabled, the default is true; the helper creates medkit_script on the wounded).
+-- Anti-spam: layers 4-6 together give at most one reminder per remind_antispam_sec of real time.
+-- The records of the downed (downs) are saved with the addon (pstor is online only); cooldowns and spots are runtime.
+-- The tick is called from actor_on_update (gwd_companion_extended_main), not more often than TICK_MS; on_level_changing
+-- and save / load / reset / unload are called from there too.
+
+local common = gwd_companion_extended_common
+local log = common.log
+
+OPT_SPOT = "gwd_ce_rem_spot"
+OPT_TILE = "gwd_ce_rem_tile"
+OPT_NOTIFY = "gwd_ce_rem_notify"
+OPT_FAR = "gwd_ce_rem_far"
+OPT_LEVEL = "gwd_ce_rem_level"
+OPT_EVAC = "gwd_ce_rem_evac"
+
+NOTIFY_ID = "gwd_companion_extended_down"
+-- The base spot type with a minimap variant (configs\ui\map_spots.xml / map_spots_16.xml)
+SPOT_TYPE = "ui_pda2_medic_location"
+NOTIFY_ICON = "ui_inGame2_PDA_icon_Stalker_Medic"
+
+local TICK_MS = 500
+local SLOW_MS = 2000
+
+-- [id of the fighter] = {name, icon, since = CTime table of the fall, away = CTime table of the moment the fighter was
+-- first seen on another level than the player, evac = true after the evacuation, base_id = smart of the evacuation}; saved
+local downs = {}
+-- [id of the fighter] = id of the object that carries his spot (the fighter or the base); runtime
+local spots = {}
+-- time_global() of the last reminder of the layers 4-6; runtime
+local last_reminder = nil
+-- [id of the fighter] = true: the squad was evacuated, the pstor value fight_from_point of the fighter is to be cleared when he is online; saved
+local stale = {}
+local next_tick = 0
+local next_slow = 0
+
+local function option(id, def)
+  local v = addons.options.get(common.OPT_TAB .. ":" .. id)
+  if v == nil then
+    return def
+  end
+  return v
+end
+
+local function on(id)
+  return option(id, true) == true
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Records
+----------------------------------------------------------------------------------------------------------------------
+local function new_rec(npc)
+  local rec = {name = npc:character_name(), icon = npc:character_icon(), since = common.now_table()}
+  downs[npc:id()] = rec
+  return rec
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Layer 1: the map spot
+----------------------------------------------------------------------------------------------------------------------
+local function spot_hint(rec)
+  if rec.evac and rec.base_id then
+    return common.text("st_gwd_ce_rem_spot_base", rec.name or "?")
+  end
+  return common.text("st_gwd_ce_rem_spot_hint", rec.name or "?")
+end
+
+-- The map exists (a call of the level functions without a level crashes the engine, e.g. in on_unload)
+local function level_present()
+  return level and level.present and level.present()
+end
+
+-- Distance reminders per fall: at most #FAR_GAP_MIN; the gap (game minutes) before the n-th one counts from the fall (n = 1)
+-- or from the previous reminder
+local FAR_GAP_MIN = {10, 30, 60}
+
+-- Take our spot off the map (only a spot that this module put)
+local function spot_remove(id)
+  local obj = spots[id]
+  if obj == nil then
+    return
+  end
+  spots[id] = nil
+  if level_present() and level.map_has_object_spot(obj, SPOT_TYPE) ~= 0 then
+    level.map_remove_object_spot(obj, SPOT_TYPE)
+  end
+end
+
+-- The spot of the fighter is where it should be: on him, after the evacuation on his base, none with the option off
+local function spot_sync(id, rec)
+  local want = nil
+  if on(OPT_SPOT) then
+    want = (rec.evac and rec.base_id) or id
+  end
+  local have = spots[id]
+  if have ~= nil and (have ~= want or level.map_has_object_spot(have, SPOT_TYPE) == 0) then
+    -- moved, or the map was rebuilt (a level change drops the spots without a save flag)
+    spot_remove(id)
+    have = nil
+  end
+  if want ~= nil and have == nil and level.map_has_object_spot(want, SPOT_TYPE) == 0 then
+    level.map_add_object_spot(want, SPOT_TYPE, spot_hint(rec))
+    spots[id] = want
+  end
+end
+
+local function drop_rec(id, why)
+  spot_remove(id)
+  downs[id] = nil
+  log("reminders: the record of %s is dropped: %s", tostring(id), why)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Layer 2: the tile in the command menu (gwd_companion_extended_tiles)
+----------------------------------------------------------------------------------------------------------------------
+-- The fighter is shown as badly wounded: he is down and not evacuated yet
+function tile_down(id)
+  local rec = downs[id]
+  return rec ~= nil and not rec.evac and on(OPT_TILE) and gwd_companion_extended_survival.no_death_enabled()
+end
+
+-- The fighter (by id) is down and not evacuated, online or offline, regardless of the options. Used by the anti-AWOL
+-- module: it sees the pstor mark of online fighters only, so a squad with an offline downed fighter must not be moved
+function is_down_id(id)
+  local rec = id and downs[id]
+  return rec ~= nil and not rec.evac and gwd_companion_extended_survival.no_death_enabled()
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Layers 4-6: cards
+----------------------------------------------------------------------------------------------------------------------
+-- A click on the card: the PDA map tab (the API gives no way to center the map on a spot). In the modes with a PDA shell
+-- (Survival, Meatgrinder) the tab opens through the shell, as the key of the PDA map does (axr_keybind); the engine API
+-- addons.pda_open_tab does not work there
+local function open_map(n)
+  local modes = rawget(_G, "gw_game_modes")
+  local shell = modes and modes.pda_shell and modes.pda_shell()
+  if shell then
+    shell.open("eptMap")
+  elseif addons.pda_open_tab then
+    addons.pda_open_tab("eptMap")
+  end
+  n.dismiss()
+end
+
+-- A card; an engine without addons.notify (or without a place to draw) - the PDA news
+local function announce(rec, text)
+  local n = type(addons.notify) == "function" and addons.notify(NOTIFY_ID, {text = text, data = rec.name})
+  if not n then
+    utils.news_params(rec.name or "", text, rec.icon or "ui_pda2_mtask_overlay", 0, common.setting("news_showtime_ms", 10000))
+  end
+end
+
+-- At most one reminder of the layers 4-6 per remind_antispam_sec of real time
+local function antispam_ok()
+  local now = time_global()
+  local gap = common.setting("remind_antispam_sec", 60) * 1000
+  return last_reminder == nil or now < last_reminder or now - last_reminder >= gap
+end
+
+-- Layer 4: the fighter has just gone down (survival.go_down)
+function on_down(npc)
+  if not npc then
+    return
+  end
+  local rec = new_rec(npc)
+  log("reminders: %s is down", tostring(rec.name))
+  if not on(OPT_NOTIFY) then
+    return
+  end
+  if not antispam_ok() then
+    log("reminders: the card about %s is skipped (anti-spam)", tostring(rec.name))
+    return
+  end
+  last_reminder = time_global()
+  announce(rec, common.text("st_gwd_ce_rem_down", rec.name or "?"))
+end
+
+-- Layer 7: the fighter stood up by the timer of the option (survival.tick_member): the short news
+function on_revived(npc)
+  if not (npc and on(OPT_NOTIFY)) then
+    return
+  end
+  local rec = downs[npc:id()]
+  local name = rec and rec.name or npc:character_name()
+  utils.news_params(name or "", common.text("st_gwd_ce_rem_revived"), rec and rec.icon or npc:character_icon(), 0,
+    common.setting("news_showtime_ms", 10000))
+end
+
+-- Layer 5: the player is far from the downed fighter
+local function check_far(id, rec, se)
+  if rec.evac or not on(OPT_FAR) then
+    return
+  end
+  local st = db.storage[id]
+  local npc = st and st.object
+  local pos = npc and npc:position() or se.position
+  local d = pos:distance_to(db.actor:position())
+  if d <= common.setting("remind_distance", 100) then
+    return
+  end
+  local n = rec.far_n or 0
+  if n >= #FAR_GAP_MIN then
+    return
+  end
+  if not common.elapsed(rec.far_at or rec.since, FAR_GAP_MIN[n + 1] * 60) then
+    return
+  end
+  if not antispam_ok() then
+    return
+  end
+  rec.far_n = n + 1
+  rec.far_at = common.now_table()
+  last_reminder = time_global()
+  log("reminders: %s is %s m away - a reminder", tostring(rec.name), tostring(math.floor(d + 0.5)))
+  announce(rec, common.text("st_gwd_ce_rem_far", rec.name or "?", math.floor(d + 0.5)))
+end
+
+-- Layer 6: the player changes the level (event on_level_changing, before the base teleports the squads): a downed
+-- fighter whose squad will not follow stays here
+function on_level_changing()
+  if not on(OPT_LEVEL) or next(downs) == nil then
+    return
+  end
+  for id, rec in pairs(downs) do
+    local se = not rec.evac and alife_object(id)
+    local squad = se and get_object_squad(se)
+    if squad and IsSquad(squad) and axr_companions.companion_squads[squad.id] ~= nil and squad.commander_id and
+      squad:commander_id() ~= MAX_COUNT_ID_SIZE and not axr_companions.companion_squad_can_teleport(squad) then
+      if antispam_ok() then
+        last_reminder = time_global()
+        log("reminders: %s stays on the level - a warning", tostring(rec.name))
+        announce(rec, common.text("st_gwd_ce_rem_level", rec.name or "?"))
+      end
+      return
+    end
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Layer 8: evacuation
+----------------------------------------------------------------------------------------------------------------------
+-- The nearest friendly base of the level of the fighter (smart server object) or nil
+local function nearest_base(se)
+  local best, best_d = nil, nil
+  for _, c in ipairs(gwd_companion_extended_route.level_candidates(common.level_of(se), false)) do
+    local se_base = alife_object(c.base_id)
+    if se_base then
+      local d = se_base.position:distance_to(se.position)
+      if best == nil or d < best_d then
+        best, best_d = se_base, d
+      end
+    end
+  end
+  return best
+end
+
+-- The squad of the fighter goes to the nearest friendly base (offline squads only: the player is on another level);
+-- the stand up is done when the fighter is online again (sync_member)
+local function evacuate(id, rec, se)
+  local squad = get_object_squad(se)
+  if not (squad and IsSquad(squad) and axr_companions.companion_squads[squad.id] ~= nil) then
+    return
+  end
+  -- online: the player is near, not our case; an errand has its own wait at the base; a hostage is not a companion
+  if squad.online or gwd_companion_extended_errand.get(squad.id) or xrs_kill_wounded.hostage_list[squad:commander_id()] then
+    return
+  end
+  local base = nearest_base(se)
+  if base then
+    TeleportSquad(squad, base.position, base.m_level_vertex_id, base.m_game_vertex_id)
+    rec.base_id = base.id
+  end
+  -- the held point of the old place (fight_from_point of "wait" / "go to a point") is stale at the base: it is cleared
+  -- for every fighter of the squad when he is online (clear_stale_points)
+  for member_id in pairs(common.member_ids(squad)) do
+    stale[member_id] = true
+  end
+  rec.evac = true
+  rec.away = nil
+  log("reminders: %s is evacuated, base %s", tostring(rec.name), tostring(base and base.id))
+  local text
+  if base then
+    text = common.text("st_gwd_ce_rem_evac", rec.name or "?", common.base_title(base.id), common.level_title(common.level_of(base)))
+  else
+    text = common.text("st_gwd_ce_rem_evac_place", rec.name or "?", common.level_title(common.level_of(se)))
+  end
+  utils.news_params(rec.name or "", text, rec.icon or "ui_pda2_mtask_overlay", 0, common.setting("news_showtime_ms", 10000))
+end
+
+-- The fighter is on another level than the player
+local function check_away(id, rec, se)
+  if rec.evac then
+    return
+  end
+  if not rec.away then
+    rec.away = common.now_table()
+    return
+  end
+  if not on(OPT_EVAC) or not common.elapsed(rec.away, common.setting("evac_game_min", 60) * 60) then
+    return
+  end
+  evacuate(id, rec, se)
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Tick
+----------------------------------------------------------------------------------------------------------------------
+-- The squad was evacuated (layer 8): the held point (pstor fight_from_point of "wait" / "go to a point") still names the old
+-- place, so an online fighter would run back to it. It is cleared as soon as the fighter is online (the pstor of an offline
+-- NPC cannot be changed); the "wait" info portion stays, so the squad waits where it stands
+local function clear_stale_points()
+  if next(stale) == nil then
+    return
+  end
+  for id in pairs(stale) do
+    local st = db.storage[id]
+    local npc = st and st.object
+    if npc then
+      if npc:alive() and utils.load_var(npc, "fight_from_point") ~= nil then
+        axr_fight_from_cover.set_fight_from_point(npc, nil)
+        log("reminders: the old held point of %s is cleared", npc:name())
+      end
+      stale[id] = nil
+    else
+      local se = alife_object(id)
+      if not (se and se.alive and se:alive()) then
+        stale[id] = nil
+      end
+    end
+  end
+end
+
+-- One fighter of the companion squads: keep the record in step with the survival state
+local function sync_member(id)
+  local rec = downs[id]
+  local st = db.storage[id]
+  local npc = st and st.object
+  if npc then
+    if not npc:alive() then
+      if rec then
+        drop_rec(id, "dead")
+      end
+      return
+    end
+    local down = gwd_companion_extended_survival.is_down(npc)
+    if down and not rec then
+      -- a loaded save or a fall by other ways: no card
+      rec = new_rec(npc)
+    elseif rec and not down then
+      drop_rec(id, "stands up")
+    end
+    if rec and down and rec.evac then
+      -- he came to his senses while the player was away (layer 8): he stands up as soon as he is online
+      gwd_companion_extended_survival.stand_up(npc, common.setting("autorevive_health", 0.3))
+      drop_rec(id, "evacuated, stands up")
+    end
+    return
+  end
+  if rec then
+    local se = alife_object(id)
+    if not (se and se.alive and se:alive()) then
+      drop_rec(id, "dead")
+    end
+  end
+end
+
+-- The slow checks: distance (layer 5), another level (layer 8)
+local function slow_pass()
+  local alvl = common.actor_level()
+  for id, rec in pairs(downs) do
+    local se = alife_object(id)
+    if se then
+      if alvl ~= nil and common.level_of(se) ~= alvl then
+        check_away(id, rec, se)
+      else
+        rec.away = nil
+        check_far(id, rec, se)
+      end
+    end
+  end
+end
+
+-- actor_on_update
+function tick()
+  local now = time_global()
+  if now < next_tick then
+    return
+  end
+  next_tick = now + TICK_MS
+  if not (db.actor and alife()) then
+    return
+  end
+  local ids = addons.companions.list()
+  if type(ids) == "table" then
+    for i = 1, #ids do
+      sync_member(ids[i])
+    end
+  end
+  clear_stale_points()
+  for id in pairs(downs) do
+    -- not the list: a squad of a loaded save is not in it until the base registers it
+    if not axr_companions.is_companion_id(id) then
+      drop_rec(id, "not a companion")
+    end
+  end
+  if now >= next_slow then
+    next_slow = now + SLOW_MS
+    slow_pass()
+  end
+  for id, rec in pairs(downs) do
+    spot_sync(id, rec)
+  end
+  for id in pairs(spots) do
+    if not downs[id] then
+      spot_remove(id)
+    end
+  end
+end
+
+----------------------------------------------------------------------------------------------------------------------
+-- Registration, save, unload
+----------------------------------------------------------------------------------------------------------------------
+-- on_load of the addon: the options of the layers (the tab exists already) and the type of the cards
+function init()
+  addons.options.register(common.OPT_TAB, {id = OPT_SPOT, typ = "check", default = true})
+  addons.options.register(common.OPT_TAB, {id = OPT_TILE, typ = "check", default = true})
+  addons.options.register(common.OPT_TAB, {id = OPT_NOTIFY, typ = "check", default = true})
+  addons.options.register(common.OPT_TAB, {id = OPT_FAR, typ = "check", default = true})
+  addons.options.register(common.OPT_TAB, {id = OPT_LEVEL, typ = "check", default = true})
+  addons.options.register(common.OPT_TAB, {id = OPT_EVAC, typ = "check", default = true})
+  if type(addons.register_notification) == "function" then
+    addons.register_notification({
+      id = NOTIFY_ID,
+      title = "st_gwd_ce_rem_title",
+      icon = NOTIFY_ICON,
+      accent = "warning",
+      duration = 8000,
+      on_click = open_map
+    })
+  end
+end
+
+function save(m_data)
+  local out = {}
+  for id, rec in pairs(downs) do
+    local copy = {}
+    for k, v in pairs(rec) do
+      copy[k] = v
+    end
+    out[id] = copy
+  end
+  local stale_ids = {}
+  for id in pairs(stale) do
+    stale_ids[#stale_ids + 1] = id
+  end
+  m_data.reminders = {v = 1, downs = out, stale = stale_ids}
+end
+
+function load(m_data)
+  downs, spots, stale = {}, {}, {}
+  local d = type(m_data) == "table" and m_data.reminders
+  if type(d) ~= "table" or type(d.downs) ~= "table" then
+    return
+  end
+  for id, rec in pairs(d.downs) do
+    if type(id) == "number" and type(rec) == "table" and type(rec.since) == "table" then
+      downs[id] = rec
+    end
+  end
+  if type(d.stale) == "table" then
+    for _, id in ipairs(d.stale) do
+      if type(id) == "number" then
+        stale[id] = true
+      end
+    end
+  end
+end
+
+-- New game / a new Lua state before load_state
+function reset()
+  downs, spots, stale = {}, {}, {}
+  last_reminder = nil
+  next_tick, next_slow = 0, 0
+end
+
+-- on_unload: the spots are off the map, the cards are unregistered, the records are gone (survival lets everybody stand up)
+function unload()
+  local ids = {}
+  for id in pairs(spots) do
+    ids[#ids + 1] = id
+  end
+  for i = 1, #ids do
+    spot_remove(ids[i])
+  end
+  if type(addons.unregister_notification) == "function" then
+    addons.unregister_notification(NOTIFY_ID)
+  end
+  downs, spots, stale = {}, {}, {}
+end

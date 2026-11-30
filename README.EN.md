@@ -55,8 +55,8 @@ command menu at once (a slider applies when released); your own values are marke
 menu" button opens the menu as the middle mouse button does; F10 makes the window transparent, and the menu with the
 tiles is fully visible.
 
-- **"Save"** writes your values into the user profile (`addons.user_data`, the file `tiles_preview.ltx` in
-  `%APPDATA%\com.ruut.stalker\game\addons\gwd_companion_extended\`). They are shared by all the saves and applied on
+- **"Save"** writes your values into the appdata folder of the game (`addons.user_data`, the file `tiles_preview.ltx` in
+  `<game folder>\appdata\addons\gwd_companion_extended\`). They are shared by all the saves and applied on
   every game start, over `settings.ltx`. Without "Save" the changes live until a save is loaded or the game is closed.
 - **"Reset to settings.ltx"** removes all your values and deletes the file.
 - **"Copy as ltx"** puts the `key = value` lines of all the tile settings to the clipboard (the line "Copied to the
@@ -262,10 +262,96 @@ listed. The column is built by the API of the base `addons.register_companion_me
   longer than `offline_grace_sec` (10 s; the player went too far away). In the last case the commander reports it.
 - A squad on a sale errand does not take the order ("We're busy with the sale"). Task squads and hostages do not go.
 
+## Wounded, not killed; no AWOL; squad size
+
+**Wounded, not killed** (option "Companion is wounded, not killed", on). A hit that would kill a fighter of a companion
+squad is cancelled: the fighter goes down badly wounded (health `down_health` = 10%, below the wound gate of the base,
+20% — he lies down by himself like any wounded NPC) and becomes invulnerable. Enemies cannot finish him off: the engine
+drops the hits of an invulnerable NPC. Stand him up with a medkit through the dialog with the lying companion (hand over a
+medkit); the companion also heals himself (a medkit, hydrocodone), or another NPC helps. Health above
+`down_revive_health` (22%) — the fighter stands up, invulnerability is dropped. "Wounded stands up by himself, game
+minutes" (180 by default, 0 — never): he gets up without healing after N game minutes with low health
+`autorevive_health` (30%) and the short news "Came to his senses" (the options are stored in the player's options
+`axr_options`, not in a save: a value of 0 set earlier stays). A hit is lethal when its raw power multiplied by
+`down_hit_mult` (2.0 by default) is not less than the health. Armor and immunities are not counted, and the damage to
+the health is power × the bone coefficient (the head ×2) × the immunity (≤ 1), i.e. up to ~2× the power, so the
+threshold is conservative: better to put a fighter down once too often than to lose him. A bullet hit on a fighter who
+already lies "wounded" by `xr_wounded` is always lethal (the engine turns it into 1000 damage); the other hit types go
+through the power check. The state is kept in the save of the fighter: after a load he still lies and is invulnerable.
+Invulnerability is dropped on standing up, dismissal, switching the option off and unloading the addon.
+
+Limits: **a death in an offline fight (`gw_eoc`, far from the player) is not covered** — nobody intercepts the fighter
+there; a scripted removal of the object and hostages under escort are not touched either. Bleeding and radiation bypass
+a hit (`npc_on_before_hit` does not come), so every 0.5 s the health of a downed fighter is raised to `down_health` if it
+fell lower, and a fighter whose health is below `down_health` and who does not lie yet goes down by himself (a wounded one
+does not bleed to death).
+Hydrocodone (self-healing) lifts a lying fighter above the wound gate — he stands up.
+
+**No AWOL** (option "Bring back companions that fell behind", on). Every 2 s the squads of ordinary companions (not task
+companions, not hostages) are checked. The commander is farther than `awol_distance` (60 m) or the squad is on another
+location — first the order "follow me" (like the button "Follow me"), and if after `awol_grace_sec` (20 s) the squad is
+still far, it is carried to the player 2.5–8 m behind, out of his field of view (an online squad that the player sees
+waits until he looks away; an offline squad and a squad of another location are carried at once). Not carried: the
+"wait" and "patrol" modes, the order "move to point" / "fight from point" (the fighters hold a combat point,
+`fight_from_point`; seen for online fighters only), the assault on a base from the command menu, an errand of the addon (the ban `companion_cannot_teleport`),
+wounded and lying fighters, unique squads. The engine does the carrying with `teleport_object` (as the base does on a
+location change): online fighters go offline for a moment and come out again next to the player. The message "Fell behind,
+but caught up with you" is switched off with its option.
+
+**Squad size** (option "Maximum companions": 0 — as in the base, 1–50). The option replaces the limit of the base — the
+public variable `axr_companions.max_actor_squad_size` (50 by default in GW, `ai_tweaks\axr_companions.ltx`). `gwd_skills`
+(the seats of the "Leadership" skill) changes the same variable by deltas, so the addon does not remember an "original"
+absolute value: it keeps only its own addition (`option + skill seats − the limit of the base config`) and takes it back
+the same way, by a delta: at 0 and when the addon unloads. While the option is above 0 the addon adds the skill seats
+itself (`gwd_skills` writes nothing to the variable then). The limit of the base is read from the same
+`ai_tweaks\axr_companions.ltx` the base reads. Covered: the check `is_room_in_actor_squad` (the hiring
+dialogs in `dialogs.xml`, the squad trade `dialogs_spawn_trader.xml`) and the recruiting of prisoners in the addon
+`gwd_prisoners` (it calls the same function). The "Legend" bonus (+2) is added by the base itself, on top of the option.
+Not covered: `utils.create_companion_squad` and `addons.companions.add_squad` (the addon API, no limit check — the
+calling addon decides), task squads (not counted). Lowering the option dismisses nobody: new ones are just not taken.
+Big squads load the AI.
+
+### Reminders about a wounded companion
+
+The module `gwd_companion_extended_reminders`. Every layer has its own option on the tab of the addon, all on:
+
+- **Map spot** ("Map spot of a wounded companion"): while the fighter lies, a spot of the base type
+  `ui_pda2_medic_location` is on him (PDA and minimap), the hint is "<name> - badly wounded". The spot is put on the
+  object id, so it works offline too. It is removed on standing up, death, dismissal, switching the option off and
+  unloading the addon.
+- **Tile in the command menu** ("Wounded companion in the command menu"): a red health bar and the line "Badly wounded"
+  in the hint.
+- **Card at the moment of the fall** ("Report that a companion is badly wounded"): "Companion <name> is badly wounded",
+  a click opens the PDA map (through the PDA shell in the modes that have one, Survival and Meatgrinder; the API cannot center the map on a spot). A short news "Came to his senses" — when the
+  fighter stood up by himself by the timer.
+- **Gone far** ("Remind about the wounded when far away"): farther than `remind_distance` (100 m) — a soft reminder with
+  the distance. At most 3 per fall: the first no sooner than 10 game minutes after the fall, the second 30 minutes after
+  the first, the third 60 more minutes later (the pauses 10 / 30 / 60 are in the code, not in `settings.ltx`).
+- **Location change** ("Warn on a location change"): a warning when you leave for another location and the wounded one
+  stays (his squad in the "wait" / "patrol" mode or on an errand; an ordinary squad is carried by the base with you, the
+  lying one too).
+- The reminders "fell" / "far" / "location change" together — at most one per `remind_antispam_sec` (60 s of real time).
+- **Evacuation** ("Wounded left on a location gets to a base"): you are on another location and the wounded one stayed —
+  after `evac_game_min` (60 game minutes) the squad goes to the nearest friendly base of his location (the same bases as
+  for the errands) and waits for you there in its previous mode (the old held point of "wait" / "move to point" is cleared
+  when the fighter is online, otherwise he would run back to it); the spot is on the base, a PDA news comes. The lying
+  state of an offline fighter cannot be changed, so he stands up with the health `autorevive_health` when he is online
+  again. A squad on an errand is not touched — it waits at the base of the errand by itself.
+- **Not made: a call for help by voice.** A wounded NPC of the base already calls by himself (`xr_wounded`, theme
+  `help_heavy`, every 4–8 s); a second call would only double it.
+- **Help of the neighbours** is already in the base (`xr_help_wounded`: the companion logic `beh@general` does not switch
+  `help_wounded_enabled` off, it is on by default): another companion comes to the lying one and heals him. The addon
+  changes nothing.
+
+Saved: the records of the wounded (name, time of the fall, evacuation); spots and pauses of the reminders are in memory
+only.
+
 ## Settings
 
 - Tab "Extended companions": "Companion sells the loot" (off — no dialog, errands already given are finished), "Mark of a
-  waiting companion".
+  waiting companion", "Companion is wounded, not killed" and "Wounded stands up by himself, game minutes", "Bring back
+  companions that fell behind" (+ distance, time to catch up, message), "Maximum companions", the options `rem_*` of the
+  reminders about a wounded one (see the sections above).
 - `gamedata\configs\gwd_companion_extended\settings.ltx`, section `[gwd_ce_settings]`: the cut of the NPC (`npc_share`,
   0.30), haggling (`haggle_bonus` 0.15, `haggle_max_share` 0.60), thresholds of the dialog, threat of the way, time of
   the trade, speed "on the way", price mode and multiplier (`price_mode`, `price_mult`), the markup of an allied squad (`allied_sell_markup`, 0.1), the "Attack"
@@ -288,6 +374,9 @@ attitude, rank and reputation are not counted).
   waits at a base, he keeps the ban of teleporting after the player (`companion_cannot_teleport`) and the "wait" mode:
   dismiss and hire him again (dismissal clears the ban; "Follow me" clears only the "wait" mode). The behaviour of a companion saved in the errand section after the
   removal is checked in game (checklist 12.78 of `plans/addons_api_support/18-ingame-verification.md`).
+- If the addon is removed while the save holds fighters lying "wounded" (down), the pstor key `gwd_ce_down` stays in the
+  save for them. It does no harm: nobody reads it without the addon, the fighters just lie with 10% health like any
+  wounded NPC and get up when healed. The options of the addon live in `axr_options`, not in the save.
 
 Logs — `utils.debug` with the prefix `[addon:gwd_companion_extended]` (seen with `-logs` or `-dbgdev`): `loot: <NPC> found <section> (N item(s)
 counted)` — a counted find; `dialog: hidden for <NPC>: <reason>` — why there is no dialog; `dialog: ledger of <NPC>: …`

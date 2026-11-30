@@ -1,0 +1,105 @@
+-- gwd_companion_extended_squad_size - the maximum number of companions (D7; plans/addon_companion_extended/survival_awol_size.md).
+--
+-- The limit is the public variable axr_companions.max_actor_squad_size (ai_tweaks\axr_companions.ltx [main], read in
+-- axr_companions.on_game_start; +2 for the achievement "patriarch" is added by dialogs_axr_companion.is_room_in_actor_squad at
+-- every call). The option gwd_ce_squad_size replaces the base limit: 0 - the value of the base (the option does nothing),
+-- 1..MAX_SQUAD_SIZE - that number (plus the seats of the skill "Leadership" of gwd_skills).
+-- The variable is shared with other addons: gwd_skills adds / removes its seats there by DELTAS (var = var + new - old), and
+-- gwd_skills stops writing while this option is above 0 (it asks is_active() and the option). So this module never stores
+-- or restores an "original" absolute value (it would be spoiled by the deltas of the others): it keeps only the delta
+-- that it added itself (added) and changes the variable the same way: var = var - added + new_added. The base number
+-- needed to turn "the limit is N" into a delta is read from the same config as the base does (base_limit).
+-- The tick is called from actor_on_update (gwd_companion_extended_main); the variable is checked once per second.
+-- Lowering the option does not dismiss anybody: only new recruits are refused (the check is on the recruiting side).
+
+local common = gwd_companion_extended_common
+local log = common.log
+
+OPT_SQUAD_SIZE = "gwd_ce_squad_size"
+-- The limit of the option (the maximum of the track in gwd_companion_extended_main)
+MAX_SQUAD_SIZE = 50
+
+local TICK_MS = 1000
+
+-- The delta that this module has added to the variable now (0 - nothing); runtime
+local added = 0
+-- Does this module manage the limit now (the option is above 0): gwd_skills asks it before it writes its seats
+local active = false
+local base_cfg = nil
+local next_tick = 0
+
+local function option(id, def)
+  local v = addons.options.get(common.OPT_TAB .. ":" .. id)
+  if v == nil then
+    return def
+  end
+  return v
+end
+
+-- The limit of the base: max_actor_squad_size of ai_tweaks\axr_companions.ltx [main] (read as axr_companions.on_game_start
+-- does; the config does not change during a session)
+local function base_limit()
+  if base_cfg == nil then
+    local ini = ini_file("ai_tweaks\\axr_companions.ltx")
+    base_cfg = ini:r_float_ex("main", "max_actor_squad_size") or 2
+  end
+  return base_cfg
+end
+
+-- The seats of the skill "Leadership" (gwd_skills, value("leader_seats")): while this option is above 0 they are added to the
+-- number of the option HERE (gwd_skills writes nothing to the variable then). Soft: no gwd_skills - 0
+local function leader_seats()
+  local api = addons.import("gwd_skills")
+  if not api then
+    return 0
+  end
+  return math.max(0, math.floor(tonumber(api.value("leader_seats")) or 0))
+end
+
+-- Does this module hold its own limit now (gwd_skills asks it before it writes its seats)
+function is_active()
+  return active
+end
+
+-- Put the option into axr_companions.max_actor_squad_size (or take our delta back)
+function apply()
+  if not (axr_companions and axr_companions.Enabled) then
+    return
+  end
+  local cur = axr_companions.max_actor_squad_size
+  if type(cur) ~= "number" or cur <= 0 then
+    -- the base has not read its config yet (its on_game_start runs in an unspecified order): nothing to change
+    return
+  end
+  local want = math.min(MAX_SQUAD_SIZE, math.floor(tonumber(option(OPT_SQUAD_SIZE, 0)) or 0))
+  local new_added = 0
+  if want > 0 then
+    new_added = want + leader_seats() - base_limit()
+  end
+  active = want > 0
+  if new_added ~= added then
+    axr_companions.max_actor_squad_size = cur - added + new_added
+    log("squad_size: the limit %s -> %s (option %s, delta %s -> %s)", tostring(cur), tostring(axr_companions.max_actor_squad_size),
+      tostring(want), tostring(added), tostring(new_added))
+    added = new_added
+  end
+end
+
+-- actor_on_update
+function tick()
+  local now = time_global()
+  if now < next_tick then
+    return
+  end
+  next_tick = now + TICK_MS
+  apply()
+end
+
+-- on_unload: our delta is taken back (the module axr_companions may be gone already)
+function unload()
+  if added ~= 0 and axr_companions and type(axr_companions.max_actor_squad_size) == "number" then
+    axr_companions.max_actor_squad_size = axr_companions.max_actor_squad_size - added
+  end
+  added = 0
+  active = false
+end

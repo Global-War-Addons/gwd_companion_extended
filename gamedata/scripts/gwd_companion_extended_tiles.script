@@ -359,6 +359,9 @@ local function member_hint_text(id)
     common.text("st_gwd_ce_hint_rank", rank_title),
     common.text("st_gwd_ce_hint_loot", gwd_companion_extended_loot.total_of(id))
   }
+  if gwd_companion_extended_reminders.tile_down(id) then
+    table.insert(lines, 2, common.text("st_gwd_ce_hint_down"))
+  end
   if not npc then
     lines[#lines + 1] = common.text("st_gwd_ce_hint_medkits_unknown")
     lines[#lines + 1] = common.text("st_gwd_ce_hint_painkillers_unknown")
@@ -537,7 +540,10 @@ function update()
     local ratio = member_ratio(item.id)
     local w = math.floor(item.w * ratio + 0.5)
     item.fill:SetWndRect(Frect():set(item.x, item.y, item.x + w, item.y + BAR_H))
-    item.fill:SetColor(bar_color(ratio))
+    -- a downed fighter (gwd_companion_extended_reminders): a red bar on a dark red track
+    local down = gwd_companion_extended_reminders.tile_down(item.id)
+    item.fill:SetColor(down and GetARGB(255, 210, 40, 40) or bar_color(ratio))
+    item.track:SetColor(down and GetARGB(255, 90, 18, 18) or GetARGB(255, 25, 28, 25))
   end
   if framed then
     apply_framing(false)
@@ -608,11 +614,11 @@ function build(wnd)
     local visual = use_visual and member_visual(id) or nil
     -- health bar: dark track and a colored fill (resized in update())
     local bx = x + BAR_INSET
-    make_static(wnd, bx, bar_y, bar_w, BAR_H, BAR_TEXTURE, GetARGB(255, 25, 28, 25))
+    local track = make_static(wnd, bx, bar_y, bar_w, BAR_H, BAR_TEXTURE, GetARGB(255, 25, 28, 25))
     local fill = make_static(wnd, bx, bar_y, bar_w, BAR_H, BAR_TEXTURE, bar_color(1))
     state.items[#state.items + 1] = {id = id, pic = pic, visual = visual, thumb_done = false,
       pic_x = px, pic_y = py, pic_w = pic_w, pic_h = pic_h,
-      fill = fill, x = bx, y = bar_y, w = bar_w, tile_x = x, tile_y = y}
+      fill = fill, track = track, x = bx, y = bar_y, w = bar_w, tile_x = x, tile_y = y}
   end
   -- the hint of the tile under the cursor: attached last, drawn over the tiles
   state.hint = make_hint(wnd)

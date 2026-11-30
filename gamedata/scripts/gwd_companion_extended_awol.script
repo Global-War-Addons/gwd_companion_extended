@@ -1,0 +1,287 @@
+-- gwd_companion_extended_awol - a companion squad that fell behind comes back to the player (D6, anti-AWOL;
+-- plans/addon_companion_extended/survival_awol_size.md).
+--
+-- Every AWOL_TICK_MS (default 2 s) the squads of the regular companions of the actor are checked. A squad is "lost" when
+-- its commander is farther than awol_distance from the actor or is on another level. Then:
+--   1. the first time it is seen lost - the base order "follow" (axr_companions.set_companion_to_follow_state) for the
+--      online members;
+--   2. after awol_grace_sec the squad is still lost - the whole squad is carried to the actor (TeleportSquad of _g.script,
+--      as the base does on a level change): to a vertex BEHIND the actor, out of his field of view. An online squad that
+--      the actor can see (any member within the cone awol_view_cos of his look direction) waits; offline squads and the
+--      squads of another level are carried at once.
+-- Not touched: squads in the "wait" / "patrol" / "fight from point" modes, squads with companion_cannot_teleport (the
+-- errands of this addon set it), unique squads (companion_squad_can_teleport of the base), a squad with a wounded or down
+-- fighter, task companions and hostages (not in axr_companions.non_task_companions).
+-- Note: teleport_object of the engine takes an online object OFFLINE first; the simulation brings the members online again
+-- at the new place (they are inside the online radius of the actor).
+-- The tick is called from actor_on_update (gwd_companion_extended_main).
+
+local common = gwd_companion_extended_common
+local log = common.log
+
+OPT_AWOL = "gwd_ce_awol"
+OPT_AWOL_DISTANCE = "gwd_ce_awol_distance"
+OPT_AWOL_GRACE = "gwd_ce_awol_grace_sec"
+OPT_AWOL_NOTIFY = "gwd_ce_awol_notify"
+
+-- Distances (m) behind the actor tried for the landing point, from the farthest
+local BEHIND_DISTANCES = {8, 6, 4, 2.5}
+
+-- [squad id] = {since = time_global of the first sighting as lost}
+local lost = {}
+local next_tick = 0
+
+local function option(id, def)
+  local v = addons.options.get(common.OPT_TAB .. ":" .. id)
+  if v == nil then
+    return def
+  end
+  return v
+end
+
+function awol_enabled()
+  return option(OPT_AWOL, true) == true
+end
+
+-- At least one fighter is a regular (non task) companion: task companions have their own logic
+local function is_regular(squad)
+  for id in pairs(common.member_ids(squad)) do
+    if axr_companions.non_task_companions[id] then
+      return true
+    end
+  end
+  return false
+end
+
+-- Orders of the player that keep a squad in place; checked for EVERY fighter, not only for the commander. The "go to a point"
+-- order of the base and the assault of this addon set no info portion but the pstor value fight_from_point (the commander
+-- also gets st.beh.rally_lvid together with it), so it is checked separately for the online fighters
+local STAY_INFOS = {"npcx_beh_wait", "npcx_beh_patrol_mode", "npcx_beh_hide_in_cover"}
+
+-- Any fighter of the squad has a staying order (online: the object, offline: the server). An assault (a record of the
+-- orders module, valid for an offline squad too) and a held point of an online fighter count as staying orders as well
+local function has_stay_order(squad)
+  if gwd_companion_extended_orders.is_assaulting(squad.id) then
+    return true
+  end
+  local online = {}
+  for _, m in ipairs(common.online_members(squad)) do
+    online[m.id] = true
+    if utils.load_var(m.npc, "fight_from_point") ~= nil then
+      return true
+    end
+    for _, info in ipairs(STAY_INFOS) do
+      if m.npc:has_info(info) then
+        return true
+      end
+    end
+  end
+  local sim = alife()
+  for id in pairs(common.member_ids(squad)) do
+    if not online[id] then
+      for _, info in ipairs(STAY_INFOS) do
+        if sim:has_info(id, info) then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+-- A squad that may be moved: a regular one, free of orders that stay in place and with nobody lying wounded
+local function can_move(squad, cid)
+  if not is_regular(squad) then
+    return false
+  end
+  if xrs_kill_wounded.hostage_list[cid] then
+    return false
+  end
+  -- unique squads, companion_cannot_teleport (the errands of the addon), "wait", "patrol"
+  if not axr_companions.companion_squad_can_teleport(squad) then
+    return false
+  end
+  if gwd_companion_extended_errand.get(squad.id) then
+    return false
+  end
+  -- "wait" / "patrol" / "fight from point" orders of the player (any fighter of the squad)
+  if has_stay_order(squad) then
+    return false
+  end
+  for _, m in ipairs(common.online_members(squad)) do
+    if IsWounded(m.npc) or gwd_companion_extended_survival.is_down(m.npc) then
+      return false
+    end
+  end
+  -- an offline downed fighter is known only to the reminders module (the pstor of offline NPCs is not readable here)
+  for id in pairs(common.member_ids(squad)) do
+    if gwd_companion_extended_reminders.is_down_id(id) then
+      return false
+    end
+  end
+  return true
+end
+
+-- Is the commander lost: far or on another level. Returns lost, on_other_level
+local function is_lost(se_cmd, se_actor)
+  if common.level_of(se_cmd) ~= common.level_of(se_actor) then
+    return true, true
+  end
+  local st = db.storage[se_cmd.id]
+  local npc = st and st.object
+  local pos = npc and npc:position() or se_cmd.position
+  local limit = tonumber(option(OPT_AWOL_DISTANCE, 60)) or 60
+  return pos:distance_to(se_actor.position) > limit, false
+end
+
+-- The base order "follow" for the online fighters (the same function the player orders go through)
+local function order_follow(squad)
+  for _, m in ipairs(common.online_members(squad)) do
+    axr_companions.set_companion_to_follow_state(m.npc)
+  end
+end
+
+-- Any online fighter of the squad is in the field of view of the actor (horizontal cone, awol_view_cos)
+local function seen_by_actor(squad, actor)
+  local ap = actor:position()
+  local ad = actor:direction()
+  local alen = math.sqrt(ad.x * ad.x + ad.z * ad.z)
+  if alen < 0.001 then
+    return true
+  end
+  local cos_limit = common.setting("awol_view_cos", 0.5)
+  for _, m in ipairs(common.online_members(squad)) do
+    local p = m.npc:position()
+    local dx, dz = p.x - ap.x, p.z - ap.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len > 0.001 and (ad.x * dx + ad.z * dz) / (alen * len) > cos_limit then
+      return true
+    end
+  end
+  return false
+end
+
+-- A level vertex behind the actor (the farthest of BEHIND_DISTANCES that is reachable and not the vertex of the actor).
+-- Returns the vertex and its position, or nil
+local function vertex_behind(actor)
+  local d = actor:direction()
+  local back = vector():set(-d.x, 0, -d.z)
+  local from = actor:level_vertex_id()
+  for _, dist in ipairs(BEHIND_DISTANCES) do
+    local v = level.vertex_in_direction(from, back, dist)
+    if v and v ~= from and isValidVertex(v) then
+      local p = level.vertex_position(v)
+      if p:distance_to(actor:position()) >= 2 then
+        return v, p
+      end
+    end
+  end
+  return nil
+end
+
+local function notify(se_cmd)
+  if option(OPT_AWOL_NOTIFY, true) ~= true then
+    return
+  end
+  local name = se_cmd.character_name and se_cmd:character_name() or se_cmd:name()
+  local icon = se_cmd.character_icon and se_cmd:character_icon() or nil
+  utils.news_params(name, common.text("st_gwd_ce_awol_news"), icon, 0, common.setting("news_showtime_ms", 10000))
+end
+
+-- Carry the squad to the actor: another level - to the game vertex of the actor (as the base on a level change); the same
+-- level - behind him. false: no place yet (wait for the next tick)
+local function bring(squad, se_cmd, se_actor, actor, other_level, rec, now, grace_ms)
+  local gvid, lvid, pos
+  if other_level then
+    gvid = se_actor.m_game_vertex_id
+    local vert = game_graph():vertex(gvid)
+    lvid, pos = vert:level_vertex_id(), vert:level_point()
+  else
+    gvid = actor:game_vertex_id()
+    lvid, pos = vertex_behind(actor)
+    if not lvid then
+      -- no free place behind (walls): wait a little, then land at the actor
+      if now - rec.since < grace_ms * 3 then
+        return false
+      end
+      lvid, pos = actor:level_vertex_id(), actor:position()
+    end
+  end
+  log("awol: the squad %s is carried to the actor (other level: %s)", tostring(squad.id), tostring(other_level))
+  TeleportSquad(squad, pos, lvid, gvid)
+  notify(se_cmd)
+  return true
+end
+
+local function check_squad(squad, now, se_actor, actor)
+  local sid = squad.id
+  local cid = squad:commander_id()
+  local se_cmd = cid and cid ~= MAX_COUNT_ID_SIZE and alife_object(cid)
+  if not (se_cmd and can_move(squad, cid)) then
+    lost[sid] = nil
+    return
+  end
+  local is_far, other_level = is_lost(se_cmd, se_actor)
+  if not is_far then
+    lost[sid] = nil
+    return
+  end
+  local rec = lost[sid]
+  if not rec then
+    lost[sid] = {since = now}
+    log("awol: the squad %s is lost (other level: %s), order: follow", tostring(sid), tostring(other_level))
+    if squad.online and not other_level then
+      order_follow(squad)
+    end
+    return
+  end
+  local grace_ms = (tonumber(option(OPT_AWOL_GRACE, 20)) or 20) * 1000
+  if now - rec.since < grace_ms then
+    return
+  end
+  -- the actor sees an online squad: it waits until he looks away (offline squads and other levels are carried at once)
+  if squad.online and not other_level and seen_by_actor(squad, actor) then
+    return
+  end
+  if bring(squad, se_cmd, se_actor, actor, other_level, rec, now, grace_ms) then
+    lost[sid] = nil
+  end
+end
+
+-- actor_on_update
+function tick()
+  local now = time_global()
+  if now < next_tick then
+    return
+  end
+  next_tick = now + math.max(500, math.floor(common.setting("awol_tick_ms", 2000)))
+  if not awol_enabled() then
+    if next(lost) ~= nil then
+      lost = {}
+    end
+    return
+  end
+  local actor = db.actor
+  local sim = alife()
+  local se_actor = actor and actor:alive() and sim and sim:actor()
+  if not se_actor then
+    return
+  end
+  local squads = {}
+  for sid, squad in pairs(axr_companions.companion_squads) do
+    -- false: a squad of a loaded save that is not registered yet
+    if squad and squad.commander_id then
+      squads[#squads + 1] = squad
+    end
+  end
+  local seen = {}
+  for i = 1, #squads do
+    seen[squads[i].id] = true
+    check_squad(squads[i], now, se_actor, actor)
+  end
+  for sid in pairs(lost) do
+    if not seen[sid] then
+      lost[sid] = nil
+    end
+  end
+end

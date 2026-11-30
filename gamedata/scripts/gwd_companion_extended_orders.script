@@ -72,6 +72,11 @@ assaults = {}
 local applying = false
 local next_poll = 0
 
+-- Is the squad on an assault now (used by the anti-AWOL module: such a squad must not be called back to the player)
+function is_assaulting(squad_id)
+  return squad_id ~= nil and assaults[squad_id] ~= nil
+end
+
 ----------------------------------------------------------------------------------------------------------------------
 -- Цели
 ----------------------------------------------------------------------------------------------------------------------

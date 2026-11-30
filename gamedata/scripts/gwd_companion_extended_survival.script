@@ -1,0 +1,237 @@
+-- gwd_companion_extended_survival - a companion is "badly wounded", not killed (plans/addon_companion_extended/survival_awol_size.md, D5).
+--
+-- A hit that would kill a fighter of a companion squad is cancelled: the fighter goes down instead. Down means:
+--   - the health is set to down_health (below the wound gate of xr_wounded, hp_state = "20|...": at 20% and lower the NPC
+--     lies down by itself and can be healed with the dialog axr_companion_medkit, with a medkit of its own or by a neighbour);
+--   - npc:invulnerable(true): the engine drops the hits of the NPC, so the finishing off by enemies (xrs_kill_wounded) does
+--     no harm. This is only a secondary guard: the base resets invulnerable on its slow update, the tick puts it back. The
+--     main protection is the cancelling of the lethal hit in on_before_hit (it works while the flag is lost);
+--   - the state is a CTime table in the pstor of the NPC (VAR_DOWN = the moment of the fall, a game.time() number of an older
+--     version counts as "just now"): it survives a save/load, and the tick puts invulnerable back when the NPC is online
+--     again. It counts only with the option "no death" on; with the option off the tick removes the mark of online fighters.
+-- The way out: the health rose above down_revive_health (a medkit, hydrocodone of painkillers, a neighbour), or the option
+-- "auto stand up" (N game minutes) is over. Invulnerability is dropped on every way out, on dismissal, with the option off
+-- and in on_unload.
+-- What is NOT covered: a death in an offline fight (plugin gw_eoc), a scripted release of the object, a death by a hit that
+-- does not come through npc_on_before_hit (the engine sends it for living stalkers only). Bleeding and radiation do not
+-- come through it: the tick puts a fit fighter whose health sank below down_health down before he dies (tick_member).
+-- The tick is called from actor_on_update (gwd_companion_extended_main), not more often than TICK_MS.
+
+local common = gwd_companion_extended_common
+local log = common.log
+
+OPT_NO_DEATH = "gwd_ce_no_death"
+OPT_AUTOREVIVE = "gwd_ce_down_autorevive_min"
+
+-- The order among the subscribers of npc_on_before_hit: after the belt of the addon (-50) and the resistance of the base
+-- companions (-100), so the power that is compared with the health is the final one of the Lua subscribers
+HIT_PRIORITY = -200
+
+-- pstor of the NPC: CTime table (utils.CTime_to_table) of the fall; a number is the old format
+local VAR_DOWN = "gwd_ce_down"
+local TICK_MS = 500
+
+-- [id] = true: online fighters that are down and made invulnerable by this module (runtime)
+local downed = {}
+local next_tick = 0
+
+local function option(id, def)
+  local v = addons.options.get(common.OPT_TAB .. ":" .. id)
+  if v == nil then
+    return def
+  end
+  return v
+end
+
+function no_death_enabled()
+  return option(OPT_NO_DEATH, true) == true
+end
+
+-- The mark of this module in the pstor, regardless of the option
+local function marked(npc)
+  return npc ~= nil and utils.load_var(npc, VAR_DOWN) ~= nil
+end
+
+-- The fighter is down: the mark counts only while the option is on
+function is_down(npc)
+  return no_death_enabled() and marked(npc)
+end
+
+-- A fighter of a companion squad that may be saved from death: not a hostage under escort
+local function eligible(npc)
+  -- task companions (an escort and so on) are not saved: only the regular companions of the player
+  if not (npc and axr_companions.is_companion_id(npc:id()) and axr_companions.non_task_companions[npc:id()]) then
+    return false
+  end
+  local squad = get_object_squad(npc)
+  local cid = squad and squad.commander_id and squad:commander_id()
+  return not (cid and xrs_kill_wounded.hostage_list[cid])
+end
+
+local function release(npc, id)
+  npc:invulnerable(false)
+  utils.save_var(npc, VAR_DOWN, nil)
+  downed[id] = nil
+  log("survival: %s stands up", npc:name())
+end
+
+local function go_down(npc)
+  local id = npc:id()
+  utils.save_var(npc, VAR_DOWN, common.now_table())
+  npc:set_health_ex(common.clamp01(common.setting("down_health", 0.10)))
+  npc:invulnerable(true)
+  downed[id] = true
+  log("survival: %s is down (a lethal hit is cancelled)", npc:name())
+  -- the card, the spot and the tile mark of the reminders (gwd_companion_extended_reminders)
+  gwd_companion_extended_reminders.on_down(npc)
+end
+
+-- A way out for other modules (the evacuation of the reminders): the health, then the usual release
+function stand_up(npc, health)
+  if is_down(npc) then
+    npc:set_health_ex(common.clamp01(health or common.setting("autorevive_health", 0.3)))
+    release(npc, npc:id())
+  end
+end
+
+-- npc_on_before_hit(npc, power, dir, who, bone, hit_type, impulse, flags): flags.ret_value is the current power of the hit
+-- (a number) or false (an earlier subscriber cancelled it). Writing false (or a number <= 0) cancels the whole hit: no
+-- damage, no impulse, no hit callbacks (wiki\doc\plugins\api\character.md, "npc_on_before_hit"). The power is the raw one
+-- (before the rank immunity, the bone armor and the immunities of the NPC): the damage to the health is the power times
+-- the bone coefficient (the head, bip01_head, is 2.0 in m_stalker.ltx) times the immunity of the NPC (<= 1), so up to
+-- ~2 x power in the worst case. A hit counts as lethal when power * down_hit_mult >= health, down_hit_mult = 2.0 by
+-- default: the overestimate is on purpose - a fighter put down by a hit that would not kill him is a smaller harm than a dead one
+function on_before_hit(npc, power, dir, who, bone, hit_type, impulse, flags)
+  if not (flags and type(flags.ret_value) == "number" and flags.ret_value > 0) then
+    return
+  end
+  if not (npc and no_death_enabled() and eligible(npc)) then
+    return
+  end
+  if is_down(npc) then
+    -- the fighter is down but the engine flag is lost (a load, an offline trip): the hit is dropped anyway
+    flags.ret_value = false
+    return
+  end
+  local mult = common.setting("down_hit_mult", 2.0)
+  -- a fighter lying wounded by xr_wounded (not down of this module): the engine turns a bullet hit (hit.fire_wound) on a
+  -- wounded target into 1000 damage after this event (CAI_Stalker::Hit), so every bullet hit is lethal for him; other
+  -- hit types do no such thing and go through the power check
+  local finishing = npc:wounded() and hit_type == hit.fire_wound
+  if not finishing and flags.ret_value * mult < npc.health then
+    return
+  end
+  go_down(npc)
+  flags.ret_value = false
+end
+
+-- The state of one fighter by the tick: put invulnerable back, keep the floor of the health, check the ways out; a fit
+-- fighter whose health sank below the floor without a hit (bleeding) goes down
+local function tick_member(id, now)
+  local st = db.storage[id]
+  local npc = st and st.object
+  if not (npc and npc:alive()) then
+    downed[id] = nil
+    return
+  end
+  local since = utils.load_var(npc, VAR_DOWN)
+  if since == nil then
+    downed[id] = nil
+    -- bleeding and radiation do not go through Hit (npc_on_before_hit does not come): a fighter who has bled below the
+    -- floor of the fall goes down here, before he dies
+    if npc.health < common.clamp01(common.setting("down_health", 0.10)) and eligible(npc) then
+      go_down(npc)
+    end
+    return
+  end
+  if type(since) ~= "table" then
+    -- the old format (game.time() number, it overflows): count from now
+    since = common.now_table()
+    utils.save_var(npc, VAR_DOWN, since)
+  end
+  if not downed[id] or not npc:invulnerable() then
+    npc:invulnerable(true)
+    downed[id] = true
+  end
+  local hp = npc.health
+  if hp > common.clamp01(common.setting("down_revive_health", 0.22)) then
+    release(npc, id)
+    return
+  end
+  local minutes = tonumber(option(OPT_AUTOREVIVE, 180)) or 0
+  if minutes > 0 and common.elapsed(since, minutes * 60) then
+    -- the penalty of the auto stand up: low health (autorevive_health), not down_revive_to
+    npc:set_health_ex(common.clamp01(common.setting("autorevive_health", 0.3)))
+    release(npc, id)
+    gwd_companion_extended_reminders.on_revived(npc)
+    return
+  end
+  -- bleeding and radiation do not go through Hit: the health must not sink to zero under the floor
+  local floor = common.clamp01(common.setting("down_health", 0.10))
+  if hp < floor then
+    npc:set_health_ex(floor)
+  end
+end
+
+-- Drop the state of a fighter that is not watched any more (dismissed, the option is off, unload)
+local function drop(id)
+  local st = db and db.storage and db.storage[id]
+  local npc = st and st.object
+  if npc then
+    release(npc, id)
+  else
+    downed[id] = nil
+  end
+end
+
+-- actor_on_update
+function tick()
+  local now = time_global()
+  if now < next_tick then
+    return
+  end
+  next_tick = now + TICK_MS
+  local seen = {}
+  if no_death_enabled() then
+    local ids = addons.companions.list()
+    if type(ids) == "table" then
+      for i = 1, #ids do
+        seen[ids[i]] = true
+        tick_member(ids[i], now)
+      end
+    end
+  else
+    -- the option is off: the mark of an offline fall or of a load is removed from every online fighter
+    local ids = addons.companions.list()
+    if type(ids) == "table" then
+      for i = 1, #ids do
+        local st = db.storage[ids[i]]
+        local npc = st and st.object
+        if npc and marked(npc) then
+          release(npc, ids[i])
+        end
+      end
+    end
+  end
+  -- dismissed, or the option was switched off: no invulnerability stays behind
+  local gone = {}
+  for id in pairs(downed) do
+    if not seen[id] then
+      gone[#gone + 1] = id
+    end
+  end
+  for i = 1, #gone do
+    drop(gone[i])
+  end
+end
+
+-- on_unload: everybody stands up
+function unload()
+  local ids = {}
+  for id in pairs(downed) do
+    ids[#ids + 1] = id
+  end
+  for i = 1, #ids do
+    drop(ids[i])
+  end
+end

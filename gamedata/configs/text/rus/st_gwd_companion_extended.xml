@@ -22,6 +22,120 @@
         <text>Напарник, который продал вещи и ждёт вас на базе, отмечен на карте ПДА.</text>
     </string>
 
+    <!-- Выживание, anti-AWOL и размер отряда (gwd_companion_extended_survival / _awol / _squad_size) -->
+    <string id="ui_mm_gwd_ce_no_death">
+        <text>Напарник ранен, а не убит</text>
+    </string>
+    <string id="ui_mm_gwd_ce_no_death_hint">
+        <text>Смертельный удар не убивает бойца отряда напарников: он падает тяжело раненым и неуязвим, пока его не вылечат (аптечка, диалог с напарником). Выключено - напарники умирают как обычно. Не работает, если боец гибнет в офлайне, вдали от вас.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_down_autorevive_min">
+        <text>Раненый встаёт сам, игровых минут</text>
+    </string>
+    <string id="ui_mm_gwd_ce_down_autorevive_min_hint">
+        <text>Через сколько игровых минут тяжело раненый напарник встаёт сам (с 30% здоровья). По умолчанию 180. 0 - никогда: только если его вылечат.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol">
+        <text>Отставших напарников возвращать</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_hint">
+        <text>Отряд напарников, который далеко отстал или остался на другой локации, сначала получает приказ «за мной», а если не догнал - переносится к вам вне поля зрения. Отряды в режиме «жди» или «патруль», с приказом «иди в точку», на штурме, на поручении и раненые не переносятся.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_distance">
+        <text>Отстал, если дальше, м</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_distance_hint">
+        <text>Расстояние до игрока, дальше которого отряд напарников считается отставшим.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_grace_sec">
+        <text>Время догнать, секунд</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_grace_sec_hint">
+        <text>Сколько секунд отставшему отряду даётся самому догнать вас, прежде чем его перенесут.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_notify">
+        <text>Сообщать о возвращении отряда</text>
+    </string>
+    <string id="ui_mm_gwd_ce_awol_notify_hint">
+        <text>Показывать сообщение, когда отставшего напарника перенесли к вам.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_squad_size">
+        <text>Максимум напарников</text>
+    </string>
+    <string id="ui_mm_gwd_ce_squad_size_hint">
+        <text>Сколько напарников можно нанять. 0 - как в базе игры. Уменьшение никого не увольняет: новых просто не возьмут. Большие отряды сильно нагружают ИИ и снижают частоту кадров.</text>
+    </string>
+    <string id="st_gwd_ce_awol_news">
+        <text>Отстал, но уже догнал вас.</text>
+    </string>
+    <!-- Напоминания о раненом напарнике (gwd_companion_extended_reminders) -->
+    <string id="ui_mm_gwd_ce_rem_spot">
+        <text>Метка раненого напарника на карте</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_spot_hint">
+        <text>Пока напарник тяжело ранен, на карте ПДА и миникарте стоит метка на нём (или на его базе, если он ждёт вас там).</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_tile">
+        <text>Раненый напарник в меню команд</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_tile_hint">
+        <text>Плитка тяжело раненого напарника в меню команд: красная полоса здоровья и пометка «Тяжело ранен» в подсказке.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_notify">
+        <text>Сообщать, что напарник тяжело ранен</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_notify_hint">
+        <text>Карточка в момент падения (клик открывает карту ПДА) и короткая новость, когда раненый пришёл в себя сам.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_far">
+        <text>Напомнить о раненом, если ушёл далеко</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_far_hint">
+        <text>Если вы далеко (100 м по умолчанию) от тяжело раненого напарника, придёт мягкое напоминание с расстоянием: не раньше чем через 10 игровых минут после падения, затем через 30 и 60 минут - не больше 3 напоминаний на одно падение.</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_level">
+        <text>Предупреждать при смене локации</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_level_hint">
+        <text>Предупреждение, когда вы уходите на другую локацию, а тяжело раненый напарник остаётся (его отряд в режиме «жди» или на поручении).</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_evac">
+        <text>Раненый, оставшийся на локации, добирается до базы</text>
+    </string>
+    <string id="ui_mm_gwd_ce_rem_evac_hint">
+        <text>Вы ушли на другую локацию, а тяжело раненый напарник остался: через игровой час он приходит в себя, и отряд уходит к ближайшей дружественной базе и ждёт вас там. Метка - на базе.</text>
+    </string>
+    <string id="st_gwd_ce_rem_title">
+        <text>Напарник ранен</text>
+    </string>
+    <string id="st_gwd_ce_rem_down">
+        <text>Напарник %s тяжело ранен.</text>
+    </string>
+    <string id="st_gwd_ce_rem_spot_hint">
+        <text>%s - тяжело ранен</text>
+    </string>
+    <string id="st_gwd_ce_rem_spot_base">
+        <text>%s - ждёт вас здесь</text>
+    </string>
+    <string id="st_gwd_ce_hint_down">
+        <text>Тяжело ранен</text>
+    </string>
+    <string id="st_gwd_ce_rem_far">
+        <text>%s тяжело ранен и остался в %d м от вас.</text>
+    </string>
+    <string id="st_gwd_ce_rem_level">
+        <text>%s тяжело ранен и остаётся на прошлой локации.</text>
+    </string>
+    <string id="st_gwd_ce_rem_revived">
+        <text>Пришёл в себя.</text>
+    </string>
+    <string id="st_gwd_ce_rem_evac">
+        <text>%s пришёл в себя и добрался до базы «%s» (%s). Ждёт вас там.</text>
+    </string>
+    <string id="st_gwd_ce_rem_evac_place">
+        <text>%s пришёл в себя и ждёт вас там, где остался (%s).</text>
+    </string>
+
     <!-- Диалог «Продай найденное» (gwd_companion_extended_dialogs.xml, gwd_ce_sell_loot) -->
     <string id="st_gwd_ce_ask">
         <text>Сможешь сходить и продать найденные вещи?</text>
