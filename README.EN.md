@@ -7,8 +7,6 @@ has the loot sale: a hired companion who searched the bodies and picked up loot 
 of his (or an allied) faction and sells what he found. The money is shared between the fighters of the squad and the
 player. Plan and decisions of the developer — `plans/addon_companion_extended/plan.md` (folder `plans` of the workspace).
 
-Until 2026-11-14 the addon was called `gwd_companion_trade` ("Companion trade"); the ids of its dialogs, strings and
-options began with `gwd_ct_` then, now with `gwd_ce_`.
 
 No file of the base is replaced and no Lua of the base is changed: the logic section is a DLTX patch of
 `scripts\beh_companion.ltx`, the dialogs are an own XML and a patch of the info portion `global_dialogs`, the rest are
